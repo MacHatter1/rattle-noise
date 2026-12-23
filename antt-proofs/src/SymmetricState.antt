@@ -1,0 +1,240 @@
+-- Noise Protocol Framework (Revision 34) — §5.2 SymmetricState & Formal Proofs
+
+from Prim.Native.Nat use zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from native.List use length, length-append, length-replicate, replicate
+from noise_proto.CipherState use
+    CipherState, cipher_state_ct_len, cipher_state_round_trip, decrypt_with_ad, encrypt_with_ad,
+    has_key, initialize_key
+from noise_proto.Types use
+    Bytes, Cipher, HASHLEN, Hash, NoiseError, Result, TAGLEN, err, hash_two, ok
+from std.Bool use cond, false, true
+from std.List use [], ◌++◌
+from std.Option use none, some
+from std.Path use Path, refl, ◌≡◌
+
+-- ============================================================================
+-- §5.2 SymmetricState Definition
+-- ============================================================================
+
+pub record SymmetricState : Type 0 where
+  pub cs : CipherState
+  pub ck : Bytes
+  pub h : Bytes
+
+-- ============================================================================
+-- §5.2 SymmetricState Operations
+-- ============================================================================
+
+-- Explicitly models the §5.2 boundary:
+--   len <= 32: right zero-pad to HASHLEN (32) bytes
+--   len > 32:  H.hash(protocol_name)
+unfoldable pub initialize_symmetric : Hash → Bytes → SymmetricState
+initialize_symmetric H protocol_name =
+    let h0 : Bytes =
+          cond (leb (length protocol_name) HASHLEN)
+            (protocol_name ++ replicate (HASHLEN - length protocol_name) 0)
+            (H.hash protocol_name)
+    in
+    record { cs = initialize_key none; ck = h0; h = h0 }
+
+unfoldable pub mix_key : Hash → SymmetricState → Bytes → SymmetricState
+mix_key H ss ikm =
+    let out = H.hkdf2 ss.ck ikm in
+    record ss { cs = initialize_key (some out.1); ck = out.0 }
+
+unfoldable pub mix_hash : Hash → SymmetricState → Bytes → SymmetricState
+mix_hash H ss bs =
+    record ss { h = hash_two H ss.h bs }
+
+unfoldable pub mix_key_and_hash : Hash → SymmetricState → Bytes → SymmetricState
+mix_key_and_hash H ss ikm =
+    let out = H.hkdf3 ss.ck ikm in
+    record ss { cs = initialize_key (some out.2); ck = out.0; h = hash_two H ss.h out.1 }
+
+abbrev pub get_handshake_hash : SymmetricState → Bytes
+get_handshake_hash ss = ss.h
+
+unfoldable pub encrypt_and_hash :
+    Cipher → Hash → SymmetricState → Bytes →
+    Result (SymmetricState × Bytes) (SymmetricState × NoiseError)
+encrypt_and_hash C H ss pt =
+    elim (encrypt_with_ad C ss.cs ss.h pt)
+      [ err p ↦ err (ss, p.1)
+      | ok p ↦
+          let ss' : SymmetricState = record ss { cs = p.0; h = hash_two H ss.h p.1 } in
+          ok (ss', p.1) ]
+
+unfoldable pub decrypt_and_hash :
+    Cipher → Hash → SymmetricState → Bytes →
+    Result (SymmetricState × Bytes) (SymmetricState × NoiseError)
+decrypt_and_hash C H ss ct =
+    elim (decrypt_with_ad C ss.cs ss.h ct)
+      [ err p ↦ err (ss, p.1)
+      | ok p ↦
+          let ss' : SymmetricState = record ss { cs = p.0; h = hash_two H ss.h ct } in
+          ok (ss', p.1) ]
+
+unfoldable pub split : Hash → SymmetricState → CipherState × CipherState × Bytes
+split H ss =
+    let out = H.hkdf2 ss.ck [] in
+    (initialize_key (some out.0), initialize_key (some out.1), ss.h)
+
+-- ============================================================================
+-- Theorem 1: initialize_symmetric Boundary Laws (len <= 32 vs len > 32)
+-- ============================================================================
+
+pub initialize_symmetric_short :
+    (H : Hash) (name : Bytes) →
+    length name ≤ HASHLEN →
+    (initialize_symmetric H name).h ≡ name ++ replicate (HASHLEN - length name) 0
+unfolding initialize_symmetric
+initialize_symmetric_short H name hlen = grind_qf
+
+pub initialize_symmetric_long :
+    (H : Hash) (name : Bytes) →
+    HASHLEN < length name →
+    (initialize_symmetric H name).h ≡ H.hash name
+unfolding initialize_symmetric
+initialize_symmetric_long H name hlen = grind_qf
+
+pub initialize_symmetric_hashlen :
+    (H : Hash) (name : Bytes) →
+    (length (initialize_symmetric H name).h ≡ HASHLEN)
+    × (length (initialize_symmetric H name).ck ≡ HASHLEN)
+    × (has_key (initialize_symmetric H name).cs ≡ false)
+unfolding initialize_symmetric
+initialize_symmetric_hashlen H name =
+    let p_app :
+          length (name ++ replicate (HASHLEN - length name) zero)
+            ≡ length name + length (replicate (HASHLEN - length name) zero) =
+          length-append name (replicate (HASHLEN - length name) zero)
+    in
+    let p_rep : length (replicate (HASHLEN - length name) zero) ≡ HASHLEN - length name =
+          length-replicate (HASHLEN - length name) zero
+    in
+    let p_hash : length (H.hash name) ≡ HASHLEN = H.hash_len name in
+    grind_qf (p_app, p_rep, p_hash)
+
+-- ============================================================================
+-- Theorem 2: Atomic Rollback on Failure (both cs and h unchanged on Err)
+-- ============================================================================
+
+pub encrypt_and_hash_atomic_rollback :
+    (C : Cipher) (H : Hash) (ss ss' : SymmetricState) (pt : Bytes) (e : NoiseError) →
+    encrypt_and_hash C H ss pt ≡ err (ss', e) →
+    (ss' ≡ ss) × (ss'.cs ≡ ss.cs) × (ss'.h ≡ ss.h)
+unfolding encrypt_and_hash
+encrypt_and_hash_atomic_rollback C H ss ss' pt e h =
+    go (encrypt_with_ad C ss.cs ss.h pt) h
+  where
+    go :
+        (r : Result (CipherState × Bytes) (CipherState × NoiseError)) →
+        Path (Result (SymmetricState × Bytes) (SymmetricState × NoiseError))
+          (elim r
+            [ err p ↦ err (ss, p.1)
+            | ok p ↦
+                let ss1 : SymmetricState = record ss { cs = p.0; h = hash_two H ss.h p.1 } in
+                ok (ss1, p.1) ])
+          (err (ss', e)) →
+        (ss' ≡ ss) × (ss'.cs ≡ ss.cs) × (ss'.h ≡ ss.h)
+    go (err p) he = grind_qf
+    go (ok p) he = absurd (cc he)
+
+pub decrypt_and_hash_atomic_rollback :
+    (C : Cipher) (H : Hash) (ss ss' : SymmetricState) (ct : Bytes) (e : NoiseError) →
+    decrypt_and_hash C H ss ct ≡ err (ss', e) →
+    (ss' ≡ ss) × (ss'.cs ≡ ss.cs) × (ss'.h ≡ ss.h)
+unfolding decrypt_and_hash
+decrypt_and_hash_atomic_rollback C H ss ss' ct e h =
+    go (decrypt_with_ad C ss.cs ss.h ct) h
+  where
+    go :
+        (r : Result (CipherState × Bytes) (CipherState × NoiseError)) →
+        Path (Result (SymmetricState × Bytes) (SymmetricState × NoiseError))
+          (elim r
+            [ err p ↦ err (ss, p.1)
+            | ok p ↦
+                let ss1 : SymmetricState = record ss { cs = p.0; h = hash_two H ss.h ct } in
+                ok (ss1, p.1) ])
+          (err (ss', e)) →
+        (ss' ≡ ss) × (ss'.cs ≡ ss.cs) × (ss'.h ≡ ss.h)
+    go (err p) he = grind_qf
+    go (ok p) he = absurd (cc he)
+
+-- ============================================================================
+-- Theorem 3: encrypt_and_hash / decrypt_and_hash Round-Trip
+--            Preserving Identical (cs, ck, h) on Both Sides
+-- ============================================================================
+
+pub symmetric_state_round_trip :
+    (C : Cipher) (H : Hash) (ss ss' : SymmetricState) (pt ct : Bytes) →
+    encrypt_and_hash C H ss pt ≡ ok (ss', ct) →
+    decrypt_and_hash C H ss ct ≡ ok (ss', pt)
+unfolding encrypt_and_hash decrypt_and_hash
+symmetric_state_round_trip C H ss ss' pt ct h =
+    go (encrypt_with_ad C ss.cs ss.h pt) refl h
+  where
+    go :
+        (r : Result (CipherState × Bytes) (CipherState × NoiseError)) →
+        encrypt_with_ad C ss.cs ss.h pt ≡ r →
+        Path (Result (SymmetricState × Bytes) (SymmetricState × NoiseError))
+          (elim r
+            [ err p ↦ err (ss, p.1)
+            | ok p ↦
+                let ss1 : SymmetricState = record ss { cs = p.0; h = hash_two H ss.h p.1 } in
+                ok (ss1, p.1) ])
+          (ok (ss', ct)) →
+        Path (Result (SymmetricState × Bytes) (SymmetricState × NoiseError))
+          (elim (decrypt_with_ad C ss.cs ss.h ct)
+            [ err p ↦ err (ss, p.1)
+            | ok p ↦
+                let ss1 : SymmetricState = record ss { cs = p.0; h = hash_two H ss.h ct } in
+                ok (ss1, p.1) ])
+          (ok (ss', pt))
+    go (err p) hr he = absurd (cc he)
+    go (ok p) hr he =
+        let ct_eq : ct ≡ p.1 = grind_qf in
+        let ss'_eq : ss' ≡ record ss { cs = p.0; h = hash_two H ss.h p.1 } = grind_qf in
+        let hdec : decrypt_with_ad C ss.cs ss.h p.1 ≡ ok (p.0, pt) =
+              cipher_state_round_trip C ss.cs p.0 ss.h pt p.1 hr
+        in
+        rw (ct_eq, ss'_eq, hdec) refl
+
+pub encrypt_and_hash_ct_len :
+    (C : Cipher) (H : Hash) (ss ss' : SymmetricState) (pt ct : Bytes) →
+    encrypt_and_hash C H ss pt ≡ ok (ss', ct) →
+    length ct ≡ cond (has_key ss.cs) (length pt + TAGLEN) (length pt)
+unfolding encrypt_and_hash
+encrypt_and_hash_ct_len C H ss ss' pt ct h =
+    go (encrypt_with_ad C ss.cs ss.h pt) refl h
+  where
+    go :
+        (r : Result (CipherState × Bytes) (CipherState × NoiseError)) →
+        encrypt_with_ad C ss.cs ss.h pt ≡ r →
+        Path (Result (SymmetricState × Bytes) (SymmetricState × NoiseError))
+          (elim r
+            [ err p ↦ err (ss, p.1)
+            | ok p ↦
+                let ss1 : SymmetricState = record ss { cs = p.0; h = hash_two H ss.h p.1 } in
+                ok (ss1, p.1) ])
+          (ok (ss', ct)) →
+        length ct ≡ cond (has_key ss.cs) (length pt + TAGLEN) (length pt)
+    go (err p) hr he = absurd (cc he)
+    go (ok p) hr he =
+        let ct_eq : ct ≡ p.1 = grind_qf in
+        rw ct_eq (cipher_state_ct_len C ss.cs p.0 ss.h pt p.1 hr)
+
+-- ============================================================================
+-- Theorem 4: split produces keyed CipherStates at nonce 0 with preserved h
+-- ============================================================================
+
+pub split_invariants :
+    (H : Hash) (ss : SymmetricState) →
+    (has_key (split H ss).0 ≡ true)
+    × ((split H ss).0.n ≡ 0)
+    × (has_key (split H ss).1 ≡ true)
+    × ((split H ss).1.n ≡ 0)
+    × ((split H ss).2 ≡ ss.h)
+unfolding split
+split_invariants H ss = (refl, refl, refl, refl, refl)

@@ -1,0 +1,15 @@
+# Bazel
+bazel-*
+user.bazelrc
+
+# AnTT & Rattle caches/builds
+.antt-cache/
+antt-cache/
+*.cache
+build/
+
+# Rust / Cargo
+target/
+
+# macOS
+.DS_Store

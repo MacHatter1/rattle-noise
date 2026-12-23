@@ -1,0 +1,36 @@
+# Copyright 2026 rattle-noise contributors
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_library(
+    name = "handshake_state",
+    deps = [
+        "//core/cipher_state",
+        "//core/symmetric_state",
+        "//core/traits",
+        "//crypto/blake2s",
+        "//crypto/chacha20poly1305",
+        "//crypto/sha256",
+        "//crypto/x25519",
+    ],
+)
+
+rattle_binary(
+    name = "vector_cli",
+    root = "examples/vector_cli.rt",
+    srcs = ["examples/vector_cli.rt"],
+    specs = [],
+    proofs = [],
+    deps = [
+        ":handshake_state",
+        "//core/cipher_state",
+        "//core/symmetric_state",
+        "//core/traits",
+        "//crypto/blake2s",
+        "//crypto/chacha20poly1305",
+        "//crypto/sha256",
+        "//crypto/x25519",
+        "@rattle//library/std",
+    ],
+)

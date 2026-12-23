@@ -1,0 +1,45 @@
+-- Copyright 2026 rattle-noise contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_xor, cond, length, ltb, ℕ, ◌++◌, ◌-◌, ◌∷◌
+from native.List use replicate
+from std.List use map
+
+-- Zero-pads a byte list on the right up to `n` bytes (no-op if already `>= n`).
+abbrev pub pad_zeros : ℕ → List ℕ → List ℕ
+pad_zeros n xs = xs ++ replicate (n - length xs) 0
+
+-- XORs every byte in a list with a constant byte mask.
+abbrev pub xor_byte : ℕ → List ℕ → List ℕ
+xor_byte mask xs = map (λ b. bit_xor b mask) xs
+
+-- RFC 2104 HMAC-HASH key normalization for 64-byte block size.
+abbrev pub hmac_key : (List ℕ → List ℕ) → List ℕ → List ℕ
+hmac_key hash_fn key =
+  cond (ltb 64 (length key)) (pad_zeros 64 (hash_fn key)) (pad_zeros 64 key)
+
+-- RFC 2104 HMAC-HASH specification (Noise §4.3).
+abbrev pub spec_hmac : (List ℕ → List ℕ) → List ℕ → List ℕ → List ℕ
+spec_hmac hash_fn key msg =
+  let k0 = hmac_key hash_fn key in
+  let inner = hash_fn (xor_byte 54 k0 ++ msg) in
+  hash_fn (xor_byte 92 k0 ++ inner)
+
+-- Noise §4.3 2-output HKDF specification.
+abbrev pub spec_hkdf2 : (List ℕ → List ℕ) → List ℕ → List ℕ → List ℕ × List ℕ
+spec_hkdf2 hash_fn ck ikm =
+  let temp_key = spec_hmac hash_fn ck ikm in
+  let out1 = spec_hmac hash_fn temp_key [ 1 ] in
+  let out2 = spec_hmac hash_fn temp_key (out1 ++ [ 2 ]) in
+  (out1, out2)
+
+-- Noise §4.3 3-output HKDF specification.
+abbrev pub spec_hkdf3 : (List ℕ → List ℕ) → List ℕ → List ℕ → List ℕ × List ℕ × List ℕ
+spec_hkdf3 hash_fn ck ikm =
+  let temp_key = spec_hmac hash_fn ck ikm in
+  let out1 = spec_hmac hash_fn temp_key [ 1 ] in
+  let out2 = spec_hmac hash_fn temp_key (out1 ++ [ 2 ]) in
+  let out3 = spec_hmac hash_fn temp_key (out2 ++ [ 3 ]) in
+  (out1, out2, out3)

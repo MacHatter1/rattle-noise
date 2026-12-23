@@ -1,0 +1,126 @@
+-- Noise Protocol Framework (Revision 34) — Core Types, Constants, and Cryptographic Interfaces
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from native.List use drop, length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌≡◌
+
+-- ============================================================================
+-- Noise Revision 34 Constants (§3, §4, §5)
+-- ============================================================================
+
+abbrev pub MAX_MESSAGE_LEN : ℕ
+MAX_MESSAGE_LEN = 65535
+
+abbrev pub MAX_NONCE : ℕ
+MAX_NONCE = 18446744073709551615
+
+abbrev pub KEYLEN : ℕ
+KEYLEN = 32
+
+abbrev pub TAGLEN : ℕ
+TAGLEN = 16
+
+abbrev pub HASHLEN : ℕ
+HASHLEN = 32
+
+abbrev pub DHLEN : ℕ
+DHLEN = 32
+
+abbrev pub PSK_LEN : ℕ
+PSK_LEN = 32
+
+abbrev pub MAX_TRANSPORT_PLAINTEXT_LEN : ℕ
+MAX_TRANSPORT_PLAINTEXT_LEN = 65519
+
+-- Byte sequences modeled as lists of native naturals
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+-- ============================================================================
+-- Error & Result Types
+-- ============================================================================
+
+pub data NoiseError : Type 0 where
+  NonceExhausted : NoiseError
+  EmptyKey : NoiseError
+  AuthFailed : NoiseError
+  MessageTooLong : NoiseError
+  MessageTooShort : NoiseError
+  BufferTooSmall : NoiseError
+  InvalidDhOutput : NoiseError
+  InvalidPatternState : NoiseError
+  MissingKey : NoiseError
+
+pub data Result (A E : Type 0) : Type 0 where
+  ok : A → Result A E
+  err : E → Result A E
+
+-- ============================================================================
+-- Cryptographic Algebraic Interfaces (Noise §4.1, §4.3)
+-- ============================================================================
+
+pub record Cipher : Type 0 where
+  pub encrypt : Bytes → ℕ → Bytes → Bytes → Bytes
+  pub decrypt : Bytes → ℕ → Bytes → Bytes → Option Bytes
+  pub rekey : Bytes → Bytes
+  pub encrypt_len :
+      (k : Bytes) (n : ℕ) (ad pt : Bytes) →
+      length pt ≤ MAX_TRANSPORT_PLAINTEXT_LEN →
+      length (encrypt k n ad pt) ≡ length pt + TAGLEN
+  pub aead_round_trip :
+      (k : Bytes) (n : ℕ) (ad pt : Bytes) →
+      length pt ≤ MAX_TRANSPORT_PLAINTEXT_LEN →
+      decrypt k n ad (encrypt k n ad pt) ≡ some pt
+
+pub record Hash : Type 0 where
+  pub hash : Bytes → Bytes
+  pub hkdf2 : Bytes → Bytes → Bytes × Bytes
+  pub hkdf3 : Bytes → Bytes → Bytes × Bytes × Bytes
+  pub hash_len : (bs : Bytes) → length (hash bs) ≡ HASHLEN
+  pub hkdf2_len :
+      (ck ikm : Bytes) →
+      (length (hkdf2 ck ikm).0 ≡ HASHLEN) × (length (hkdf2 ck ikm).1 ≡ HASHLEN)
+  pub hkdf3_len :
+      (ck ikm : Bytes) →
+      (length (hkdf3 ck ikm).0 ≡ HASHLEN)
+      × (length (hkdf3 ck ikm).1 ≡ HASHLEN)
+      × (length (hkdf3 ck ikm).2 ≡ HASHLEN)
+
+abbrev pub hash_two : Hash → Bytes → Bytes → Bytes
+hash_two H a b = H.hash (a ++ b)
+
+pub record Dh : Type 0 where
+  pub derive_public : Bytes → Bytes
+  pub dh : Bytes → Bytes → Option Bytes
+  pub pub_len : (priv : Bytes) → length (derive_public priv) ≡ DHLEN
+  pub dh_comm :
+      (a b : Bytes) →
+      dh a (derive_public b) ≡ dh b (derive_public a)
+
+-- ============================================================================
+-- Fundamental Byte-Slicing Lemmas (used by HandshakeState wire parsing)
+-- ============================================================================
+
+pub take_append_exact : (a b : Bytes) → take (length a) (a ++ b) ≡ a
+take_append_exact [] b = refl
+take_append_exact (x ∷ xs) b = ap (λ ys. x ∷ ys) (take_append_exact xs b)
+
+pub drop_append_exact : (a b : Bytes) → drop (length a) (a ++ b) ≡ b
+drop_append_exact [] b = refl
+drop_append_exact (x ∷ xs) b = drop_append_exact xs b
+
+pub take_append_len : (n : ℕ) (a b : Bytes) → length a ≡ n → take n (a ++ b) ≡ a
+take_append_len n a b h = rw (← h) (take_append_exact a b)
+
+pub drop_append_len : (n : ℕ) (a b : Bytes) → length a ≡ n → drop n (a ++ b) ≡ b
+drop_append_len n a b h = rw (← h) (drop_append_exact a b)
+
+pub append_nil_right : (a : Bytes) → a ++ [] ≡ a
+append_nil_right [] = refl
+append_nil_right (x ∷ xs) = ap (λ ys. x ∷ ys) (append_nil_right xs)
+
+pub append_assoc : (a b c : Bytes) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+append_assoc [] b c = refl
+append_assoc (x ∷ xs) b c = ap (λ ys. x ∷ ys) (append_assoc xs b c)

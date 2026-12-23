@@ -1,0 +1,12 @@
+# Copyright 2026 rattle-noise contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Verified Noise Protocol Framework implementation in Rattle."""
+
+module(name = "rattle_noise")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

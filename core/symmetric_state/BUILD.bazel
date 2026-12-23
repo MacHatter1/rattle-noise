@@ -1,0 +1,12 @@
+# Copyright 2026 rattle-noise contributors
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "symmetric_state",
+    deps = [
+        "//core/cipher_state",
+        "//core/traits",
+    ],
+)

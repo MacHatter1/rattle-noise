@@ -1,0 +1,19 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from native.Bool use ltb
+from std.Bool use cond
+from std.Path use refl, ◌≡◌
+
+abbrev pub sum_u8 : ℕ → ℕ → ℕ
+sum_u8 a b = a + b
+
+abbrev pub larger : ℕ → ℕ → ℕ
+larger x y = cond (ltb x y) y x
+
+pub sum_u8_comm : (a b : ℕ) → sum_u8 a b ≡ sum_u8 b a
+sum_u8_comm a b = omega
+
+pub larger_ge : (x y : ℕ) → (x ≤ larger x y) × (y ≤ larger x y)
+larger_ge x y = grind
+
+pub larger_3_7 : larger 3 7 ≡ 7
+larger_3_7 = refl

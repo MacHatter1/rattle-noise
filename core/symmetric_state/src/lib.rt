@@ -1,0 +1,200 @@
+// Copyright 2026 rattle-noise contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Noise Protocol Framework (Rev. 34) §5.2 `SymmetricState`.
+//!
+//! Enforces exact `<= 32` zero-pad vs `> 32` hash boundary on `InitializeSymmetric`,
+//! 2-output vs 3-output HKDF (`MixKey` vs `MixKeyAndHash`), atomic rollback on
+//! `EncryptAndHash` and `DecryptAndHash`, and consuming `Split`.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use cipher_state::CipherState;
+use core::marker::PhantomData;
+use traits::{hkdf2, hkdf3, Cipher, Hash, NoiseError, HASHLEN};
+
+ghost { from native.List use take };
+
+/// Noise §5.2 `SymmetricState` parameterized over abstract `Cipher` and `Hash`.
+pub struct SymmetricState<C: Cipher, H: Hash> {
+    cipher_state: CipherState<C>,
+    ck: [u8; 32],
+    h: [u8; 32],
+    _hash: PhantomData<H>,
+}
+
+impl<C: Cipher, H: Hash> Copy for SymmetricState<C, H> {}
+
+impl<C: Cipher, H: Hash> Clone for SymmetricState<C, H> {
+    #[total]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C: Cipher, H: Hash> SymmetricState<C, H> {
+    /// Noise §5.2 `InitializeSymmetric(protocol_name)`.
+    ///
+    /// - If `protocol_name.len() <= 32`: right-pads with `0x00` bytes to 32 bytes.
+    /// - If `protocol_name.len() > 32`: sets `h = H::hash(protocol_name)`.
+    /// - Sets `ck = h` and initializes `cipher_state` with empty key (`None`).
+    #[total]
+    pub fn initialize_symmetric(protocol_name: &[u8]) -> Self
+        ensures {
+            (result.h ≡ specs.spec_init_h (H-Hash.spec_hash) protocol_name.now)
+            × (result.ck ≡ result.h)
+            × (result.cipher_state.k ≡ None)
+            × (result.cipher_state.n ≡ 0)
+        }
+    {
+        let h = if protocol_name.len() <= HASHLEN {
+            let mut buf: [u8; 32] = [0u8; 32];
+            let mut i: usize = 0;
+            while i < protocol_name.len() {
+                buf[i] = protocol_name[i];
+                i += 1;
+            }
+            buf
+        } else {
+            H::hash(protocol_name)
+        };
+
+        SymmetricState {
+            cipher_state: CipherState::initialize_key(None),
+            ck: h,
+            h: h,
+            _hash: PhantomData,
+        }
+    }
+
+    /// Returns `true` iff the underlying `CipherState` currently has a key.
+    #[total]
+    pub fn has_key(&self) -> bool
+        ensures {
+            elim self.now.cipher_state.k [
+                Some _ ↦ result ≡ true
+                | None ↦ result ≡ false
+            ]
+        }
+    {
+        self.cipher_state.has_key()
+    }
+
+    /// Noise §5.2 `MixKey(input_key_material)`: 2-output HKDF updating `ck` and installing `k` with `n = 0`.
+    #[total]
+    pub fn mix_key(&mut self, ikm: &[u8])
+        ensures {
+            (self.new.ck ≡ (specs.spec_mix_key (H-Hash.spec_hash) self.old.ck ikm.now).0)
+            × (self.new.cipher_state.k ≡ Some ((specs.spec_mix_key (H-Hash.spec_hash) self.old.ck ikm.now).1))
+            × (self.new.cipher_state.n ≡ 0)
+            × (self.new.h ≡ self.old.h)
+        }
+    {
+        let (ck_next, temp_k) = hkdf2::<H>(&self.ck, ikm);
+        self.ck = ck_next;
+        self.cipher_state = CipherState::initialize_key(Some(temp_k));
+    }
+
+    /// Noise §5.2 `MixHash(msg)`: sets `h = H::hash(h || msg)`, leaving `ck` and `cipher_state` unchanged.
+    #[total]
+    pub fn mix_hash(&mut self, msg: &[u8])
+        ensures {
+            (self.new.h ≡ H-Hash.spec_hash (self.old.h ++ msg.now))
+            × (self.new.ck ≡ self.old.ck)
+            × (self.new.cipher_state ≡ self.old.cipher_state)
+        }
+    {
+        self.h = H::hash_two(&self.h, msg);
+    }
+
+    /// Noise §5.2 / §9 `MixKeyAndHash(input_key_material)`: 3-output HKDF for PSK mixing.
+    #[total]
+    pub fn mix_key_and_hash(&mut self, ikm: &[u8])
+        ensures {
+            let out = specs.spec_mix_key_and_hash (H-Hash.spec_hash) self.old.ck self.old.h ikm.now in
+            (self.new.ck ≡ out.0)
+            × (self.new.h ≡ out.1)
+            × (self.new.cipher_state.k ≡ Some out.2)
+            × (self.new.cipher_state.n ≡ 0)
+        }
+    {
+        let (ck_next, temp_h, temp_k) = hkdf3::<H>(&self.ck, ikm);
+        self.ck = ck_next;
+        self.mix_hash(&temp_h);
+        self.cipher_state = CipherState::initialize_key(Some(temp_k));
+    }
+
+    /// Noise §5.2 `GetHandshakeHash()`: returns `self.h`.
+    #[total]
+    pub fn get_handshake_hash(&self) -> [u8; 32]
+        ensures { result ≡ self.now.h }
+    {
+        self.h
+    }
+
+    /// Noise §5.2 `EncryptAndHash(plaintext)`: encrypts with AD `self.h` and mixes ciphertext into `self.h`.
+    /// Atomic on error: leaves `self` unchanged if encryption fails.
+    #[total]
+    pub fn encrypt_and_hash(
+        &mut self,
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, NoiseError>
+        ensures {
+            elim result [
+                Err _ ↦ self.new ≡ self.old
+                | Ok written ↦
+                    (self.new.ck ≡ self.old.ck)
+                    × (self.new.h ≡ H-Hash.spec_hash (self.old.h ++ take written out.new))
+            ]
+        }
+    {
+        let written = self.cipher_state.encrypt_with_ad(&self.h, plaintext, out)?;
+        let (ct, _) = out.split_at(written);
+        self.mix_hash(ct);
+        Ok(written)
+    }
+
+    /// Noise §5.2 `DecryptAndHash(ciphertext)`: decrypts with AD `self.h` and mixes `ciphertext` into `self.h`.
+    /// Atomic on error: if decryption or authentication fails, `self.h` is NOT mixed and `self.cipher_state` is unchanged.
+    #[total]
+    pub fn decrypt_and_hash(
+        &mut self,
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, NoiseError>
+        ensures {
+            elim result [
+                Err _ ↦ self.new ≡ self.old
+                | Ok _ ↦
+                    (self.new.ck ≡ self.old.ck)
+                    × (self.new.h ≡ H-Hash.spec_hash (self.old.h ++ ciphertext.now))
+            ]
+        }
+    {
+        let written = self.cipher_state.decrypt_with_ad(&self.h, ciphertext, out)?;
+        self.mix_hash(ciphertext);
+        Ok(written)
+    }
+
+    /// Noise §5.2 `Split()`: consumes `self` by value and returns `(c1, c2, handshake_hash)`.
+    /// Both returned `CipherState`s have `has_key() == true` and `n == 0`.
+    #[total]
+    pub fn split(self) -> (CipherState<C>, CipherState<C>, [u8; 32])
+        ensures {
+            let keys = specs.spec_split (H-Hash.spec_hash) self.ck in
+            (result.0.k ≡ Some keys.0)
+            × (result.0.n ≡ 0)
+            × (result.1.k ≡ Some keys.1)
+            × (result.1.n ≡ 0)
+            × (result.2 ≡ self.h)
+        }
+    {
+        let empty: [u8; 0] = [];
+        let (temp_k1, temp_k2) = hkdf2::<H>(&self.ck, &empty);
+        let c1 = CipherState::initialize_key(Some(temp_k1));
+        let c2 = CipherState::initialize_key(Some(temp_k2));
+        (c1, c2, self.h)
+    }
+}

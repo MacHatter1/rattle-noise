@@ -1,0 +1,387 @@
+// Copyright 2026 rattle-noise contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Concrete cryptographic primitive adapters and all 6 Noise Rev. 34
+//! cipher suites specified in `docs/DESIGN.md`.
+
+use crate::patterns::{
+    HandshakeKeys, Pattern, PatternIK, PatternIKpsk2, PatternNK, PatternNN, PatternXX, Role,
+    RoleInitiator, RoleResponder, Step0,
+};
+use crate::{start_initiator, start_responder, HandshakeCore, HandshakeRead, HandshakeWrite};
+use chacha20poly1305::AeadError;
+use traits::{Cipher, Dh, Hash, NoiseError};
+
+ghost { from Rattle.chacha20poly1305.specs use aead_encrypt as cc_aead_encrypt, rekey as cc_rekey };
+ghost { from Rattle.sha256.specs use sha256 as sha256_spec };
+ghost { from Rattle.blake2s.specs use blake2s as blake2s_spec };
+ghost { from Rattle.x25519.specs use derive_public as x25519_derive_public, x25519 as x25519_spec };
+
+// ---------------------------------------------------------------------------
+// Exact Noise Rev. 34 Protocol Name Byte Constants (6 target suites)
+// ---------------------------------------------------------------------------
+
+/// 32 bytes (`<= 32` zero-pad boundary, 0 pad bytes).
+pub const NOISE_NN_25519_CHACHAPOLY_SHA256: &[u8] = b"Noise_NN_25519_ChaChaPoly_SHA256";
+/// 32 bytes (`<= 32` zero-pad boundary, 0 pad bytes).
+pub const NOISE_NK_25519_CHACHAPOLY_SHA256: &[u8] = b"Noise_NK_25519_ChaChaPoly_SHA256";
+/// 32 bytes (`<= 32` zero-pad boundary, 0 pad bytes).
+pub const NOISE_XX_25519_CHACHAPOLY_SHA256: &[u8] = b"Noise_XX_25519_ChaChaPoly_SHA256";
+/// 32 bytes (`<= 32` zero-pad boundary, 0 pad bytes).
+pub const NOISE_IK_25519_CHACHAPOLY_SHA256: &[u8] = b"Noise_IK_25519_ChaChaPoly_SHA256";
+/// 33 bytes (`> 32` hash boundary: `BLAKE2s(name)`).
+pub const NOISE_XX_25519_CHACHAPOLY_BLAKE2S: &[u8] = b"Noise_XX_25519_ChaChaPoly_BLAKE2s";
+/// 37 bytes (`> 32` hash boundary: `BLAKE2s(name)`).
+pub const NOISE_IKPSK2_25519_CHACHAPOLY_BLAKE2S: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+
+// ---------------------------------------------------------------------------
+// Concrete Trait Adapters wired to //crypto/*
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone)]
+pub struct ChaChaPolyCipher;
+
+#[total]
+fn map_aead_err(e: AeadError) -> NoiseError {
+    match e {
+        AeadError::MessageTooLong => NoiseError::MessageTooLong,
+        AeadError::MessageTooShort => NoiseError::MessageTooShort,
+        AeadError::BufferTooSmall => NoiseError::BufferTooSmall,
+        AeadError::AuthFailed => NoiseError::AuthFailed,
+    }
+}
+
+impl Cipher for ChaChaPolyCipher {
+    ghost spec_encrypt = { cc_aead_encrypt };
+    ghost spec_decrypt = { specs.chacha_aead_decrypt };
+    ghost spec_rekey = { cc_rekey };
+
+    #[total]
+    fn encrypt(
+        k: &[u8; 32],
+        n: u64,
+        ad: &[u8],
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, NoiseError> {
+        match chacha20poly1305::encrypt(k, n, ad, plaintext, out) {
+            Ok(written) => Ok(written),
+            Err(e) => Err(map_aead_err(e)),
+        }
+    }
+
+    #[total]
+    fn decrypt(
+        k: &[u8; 32],
+        n: u64,
+        ad: &[u8],
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, NoiseError> {
+        match chacha20poly1305::decrypt(k, n, ad, ciphertext, out) {
+            Ok(written) => Ok(written),
+            Err(e) => Err(map_aead_err(e)),
+        }
+    }
+
+    #[total]
+    fn rekey(k: &[u8; 32]) -> [u8; 32] {
+        chacha20poly1305::rekey(k)
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Sha256Hash;
+
+impl Hash for Sha256Hash {
+    ghost spec_hash = { sha256_spec };
+
+    #[total]
+    fn hash(msg: &[u8]) -> [u8; 32] {
+        sha256::hash(msg)
+    }
+
+    #[total]
+    fn hash_two(a: &[u8], b: &[u8]) -> [u8; 32] {
+        sha256::hash_two(a, b)
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Blake2sHash;
+
+impl Hash for Blake2sHash {
+    ghost spec_hash = { blake2s_spec };
+
+    #[total]
+    fn hash(msg: &[u8]) -> [u8; 32] {
+        blake2s::hash(msg)
+    }
+
+    #[total]
+    fn hash_two(a: &[u8], b: &[u8]) -> [u8; 32] {
+        blake2s::hash_two(a, b)
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct X25519Dh;
+
+impl Dh for X25519Dh {
+    ghost spec_derive_public = { x25519_derive_public };
+    ghost spec_dh = { x25519_spec };
+
+    #[total]
+    fn derive_public(private: &[u8; 32]) -> [u8; 32] {
+        x25519::derive_public(private)
+    }
+
+    #[total]
+    fn dh(private: &[u8; 32], public: &[u8; 32]) -> Result<[u8; 32], NoiseError> {
+        match x25519::dh(private, public) {
+            Ok(shared) => Ok(shared),
+            Err(_) => Err(NoiseError::InvalidDhOutput),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type Aliases & Constructors for All 6 Concrete Noise Suites
+// ---------------------------------------------------------------------------
+
+pub type Sha256Handshake = HandshakeCore<ChaChaPolyCipher, Sha256Hash, X25519Dh>;
+pub type Blake2sHandshake = HandshakeCore<ChaChaPolyCipher, Blake2sHash, X25519Dh>;
+
+#[total]
+pub fn nn_sha256_initiator(
+    prologue: &[u8],
+) -> Result<HandshakeWrite<ChaChaPolyCipher, Sha256Hash, X25519Dh, PatternNN, RoleInitiator, Step0>, NoiseError>
+{
+    start_initiator(
+        NOISE_NN_25519_CHACHAPOLY_SHA256,
+        Pattern::NN,
+        prologue,
+        HandshakeKeys::empty(),
+    )
+}
+
+#[total]
+pub fn nn_sha256_responder(
+    prologue: &[u8],
+) -> Result<HandshakeRead<ChaChaPolyCipher, Sha256Hash, X25519Dh, PatternNN, RoleResponder, Step0>, NoiseError>
+{
+    start_responder(
+        NOISE_NN_25519_CHACHAPOLY_SHA256,
+        Pattern::NN,
+        prologue,
+        HandshakeKeys::empty(),
+    )
+}
+
+#[total]
+pub fn nk_sha256_initiator(
+    prologue: &[u8],
+    rs_pub: [u8; 32],
+) -> Result<HandshakeWrite<ChaChaPolyCipher, Sha256Hash, X25519Dh, PatternNK, RoleInitiator, Step0>, NoiseError>
+{
+    start_initiator(
+        NOISE_NK_25519_CHACHAPOLY_SHA256,
+        Pattern::NK,
+        prologue,
+        HandshakeKeys {
+            s_priv: None,
+            rs_pub: Some(rs_pub),
+            psk: None,
+        },
+    )
+}
+
+#[total]
+pub fn nk_sha256_responder(
+    prologue: &[u8],
+    s_priv: [u8; 32],
+) -> Result<HandshakeRead<ChaChaPolyCipher, Sha256Hash, X25519Dh, PatternNK, RoleResponder, Step0>, NoiseError>
+{
+    start_responder(
+        NOISE_NK_25519_CHACHAPOLY_SHA256,
+        Pattern::NK,
+        prologue,
+        HandshakeKeys {
+            s_priv: Some(s_priv),
+            rs_pub: None,
+            psk: None,
+        },
+    )
+}
+
+#[total]
+pub fn xx_sha256_initiator(
+    prologue: &[u8],
+    s_priv: [u8; 32],
+) -> Result<HandshakeWrite<ChaChaPolyCipher, Sha256Hash, X25519Dh, PatternXX, RoleInitiator, Step0>, NoiseError>
+{
+    start_initiator(
+        NOISE_XX_25519_CHACHAPOLY_SHA256,
+        Pattern::XX,
+        prologue,
+        HandshakeKeys {
+            s_priv: Some(s_priv),
+            rs_pub: None,
+            psk: None,
+        },
+    )
+}
+
+#[total]
+pub fn xx_sha256_responder(
+    prologue: &[u8],
+    s_priv: [u8; 32],
+) -> Result<HandshakeRead<ChaChaPolyCipher, Sha256Hash, X25519Dh, PatternXX, RoleResponder, Step0>, NoiseError>
+{
+    start_responder(
+        NOISE_XX_25519_CHACHAPOLY_SHA256,
+        Pattern::XX,
+        prologue,
+        HandshakeKeys {
+            s_priv: Some(s_priv),
+            rs_pub: None,
+            psk: None,
+        },
+    )
+}
+
+#[total]
+pub fn ik_sha256_initiator(
+    prologue: &[u8],
+    s_priv: [u8; 32],
+    rs_pub: [u8; 32],
+) -> Result<HandshakeWrite<ChaChaPolyCipher, Sha256Hash, X25519Dh, PatternIK, RoleInitiator, Step0>, NoiseError>
+{
+    start_initiator(
+        NOISE_IK_25519_CHACHAPOLY_SHA256,
+        Pattern::IK,
+        prologue,
+        HandshakeKeys {
+            s_priv: Some(s_priv),
+            rs_pub: Some(rs_pub),
+            psk: None,
+        },
+    )
+}
+
+#[total]
+pub fn ik_sha256_responder(
+    prologue: &[u8],
+    s_priv: [u8; 32],
+) -> Result<HandshakeRead<ChaChaPolyCipher, Sha256Hash, X25519Dh, PatternIK, RoleResponder, Step0>, NoiseError>
+{
+    start_responder(
+        NOISE_IK_25519_CHACHAPOLY_SHA256,
+        Pattern::IK,
+        prologue,
+        HandshakeKeys {
+            s_priv: Some(s_priv),
+            rs_pub: None,
+            psk: None,
+        },
+    )
+}
+
+#[total]
+pub fn xx_blake2s_initiator(
+    prologue: &[u8],
+    s_priv: [u8; 32],
+) -> Result<HandshakeWrite<ChaChaPolyCipher, Blake2sHash, X25519Dh, PatternXX, RoleInitiator, Step0>, NoiseError>
+{
+    start_initiator(
+        NOISE_XX_25519_CHACHAPOLY_BLAKE2S,
+        Pattern::XX,
+        prologue,
+        HandshakeKeys {
+            s_priv: Some(s_priv),
+            rs_pub: None,
+            psk: None,
+        },
+    )
+}
+
+#[total]
+pub fn xx_blake2s_responder(
+    prologue: &[u8],
+    s_priv: [u8; 32],
+) -> Result<HandshakeRead<ChaChaPolyCipher, Blake2sHash, X25519Dh, PatternXX, RoleResponder, Step0>, NoiseError>
+{
+    start_responder(
+        NOISE_XX_25519_CHACHAPOLY_BLAKE2S,
+        Pattern::XX,
+        prologue,
+        HandshakeKeys {
+            s_priv: Some(s_priv),
+            rs_pub: None,
+            psk: None,
+        },
+    )
+}
+
+#[total]
+pub fn ikpsk2_blake2s_initiator(
+    prologue: &[u8],
+    s_priv: [u8; 32],
+    rs_pub: [u8; 32],
+    psk: [u8; 32],
+) -> Result<HandshakeWrite<ChaChaPolyCipher, Blake2sHash, X25519Dh, PatternIKpsk2, RoleInitiator, Step0>, NoiseError>
+{
+    start_initiator(
+        NOISE_IKPSK2_25519_CHACHAPOLY_BLAKE2S,
+        Pattern::IKpsk2,
+        prologue,
+        HandshakeKeys {
+            s_priv: Some(s_priv),
+            rs_pub: Some(rs_pub),
+            psk: Some(psk),
+        },
+    )
+}
+
+#[total]
+pub fn ikpsk2_blake2s_responder(
+    prologue: &[u8],
+    s_priv: [u8; 32],
+    psk: [u8; 32],
+) -> Result<HandshakeRead<ChaChaPolyCipher, Blake2sHash, X25519Dh, PatternIKpsk2, RoleResponder, Step0>, NoiseError>
+{
+    start_responder(
+        NOISE_IKPSK2_25519_CHACHAPOLY_BLAKE2S,
+        Pattern::IKpsk2,
+        prologue,
+        HandshakeKeys {
+            s_priv: Some(s_priv),
+            rs_pub: None,
+            psk: Some(psk),
+        },
+    )
+}
+
+/// Dynamic constructor for any SHA-256 suite by pattern + role (used by `vector_cli`).
+#[total]
+pub fn init_sha256_core(
+    protocol_name: &[u8],
+    pattern: Pattern,
+    role: Role,
+    prologue: &[u8],
+    keys: HandshakeKeys,
+) -> Result<Sha256Handshake, NoiseError> {
+    HandshakeCore::initialize(protocol_name, pattern, role, prologue, keys)
+}
+
+/// Dynamic constructor for any BLAKE2s suite by pattern + role (used by `vector_cli`).
+#[total]
+pub fn init_blake2s_core(
+    protocol_name: &[u8],
+    pattern: Pattern,
+    role: Role,
+    prologue: &[u8],
+    keys: HandshakeKeys,
+) -> Result<Blake2sHandshake, NoiseError> {
+    HandshakeCore::initialize(protocol_name, pattern, role, prologue, keys)
+}

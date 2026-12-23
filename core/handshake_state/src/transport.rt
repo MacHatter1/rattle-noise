@@ -1,0 +1,132 @@
+// Copyright 2026 rattle-noise contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Noise Protocol Framework (Rev. 34) post-split `TransportState`.
+
+use cipher_state::CipherState;
+use traits::{Cipher, NoiseError};
+
+/// Post-split bidirectional Noise transport state (Noise §5.2, §5.3).
+///
+/// Created exclusively by consuming a completed `HandshakeDone` / `HandshakeCore`,
+/// preventing post-split handshake reuse by construction.
+pub struct TransportState<C: Cipher> {
+    tx: CipherState<C>,
+    rx: CipherState<C>,
+    handshake_hash: [u8; 32],
+}
+
+impl<C: Cipher> Copy for TransportState<C> {}
+
+impl<C: Cipher> Clone for TransportState<C> {
+    #[total]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C: Cipher> TransportState<C> {
+    /// Constructs a `TransportState` from split `CipherState`s and `handshake_hash`.
+    /// Initiator passes `(c1, c2)`; Responder passes `(c2, c1)`.
+    #[total]
+    pub fn from_split(
+        tx: CipherState<C>,
+        rx: CipherState<C>,
+        handshake_hash: [u8; 32],
+    ) -> Self
+        requires { (tx.k ≢ None) × (rx.k ≢ None) }
+        ensures {
+            (result.tx ≡ tx)
+            × (result.rx ≡ rx)
+            × (result.handshake_hash ≡ handshake_hash)
+        }
+    {
+        TransportState {
+            tx: tx,
+            rx: rx,
+            handshake_hash: handshake_hash,
+        }
+    }
+
+    /// Returns the 32-byte final handshake hash `h`.
+    #[total]
+    pub fn handshake_hash(&self) -> [u8; 32]
+        ensures { result ≡ self.now.handshake_hash }
+    {
+        self.handshake_hash
+    }
+
+    /// Returns the current transmit nonce.
+    #[total]
+    pub fn tx_nonce(&self) -> u64
+        ensures { result ≡ self.now.tx.n }
+    {
+        self.tx.nonce()
+    }
+
+    /// Returns the current receive nonce.
+    #[total]
+    pub fn rx_nonce(&self) -> u64
+        ensures { result ≡ self.now.rx.n }
+    {
+        self.rx.nonce()
+    }
+
+    /// Encrypts a transport payload with empty AD (`&[]`) using `tx`.
+    /// Enforces `plaintext.len() <= 65519` and `tx.n < MAX_NONCE`.
+    #[total]
+    pub fn write_message(&mut self, plaintext: &[u8], out: &mut [u8]) -> Result<usize, NoiseError>
+        ensures {
+            (self.new.rx ≡ self.old.rx)
+            × (self.new.handshake_hash ≡ self.old.handshake_hash)
+            × elim result [
+                Err _ ↦ self.new.tx ≡ self.old.tx
+                | Ok _ ↦ self.new.tx.n ≡ self.old.tx.n + 1
+            ]
+        }
+    {
+        let empty_ad: [u8; 0] = [];
+        self.tx.encrypt_with_ad(&empty_ad, plaintext, out)
+    }
+
+    /// Decrypts a transport message with empty AD (`&[]`) using `rx`.
+    /// Enforces `16 <= ciphertext.len() <= 65535`, `rx.n < MAX_NONCE`, and atomic rollback on failure.
+    #[total]
+    pub fn read_message(&mut self, ciphertext: &[u8], out: &mut [u8]) -> Result<usize, NoiseError>
+        ensures {
+            (self.new.tx ≡ self.old.tx)
+            × (self.new.handshake_hash ≡ self.old.handshake_hash)
+            × elim result [
+                Err _ ↦ self.new.rx ≡ self.old.rx
+                | Ok _ ↦ self.new.rx.n ≡ self.old.rx.n + 1
+            ]
+        }
+    {
+        let empty_ad: [u8; 0] = [];
+        self.rx.decrypt_with_ad(&empty_ad, ciphertext, out)
+    }
+
+    /// Rekeys the transmit `CipherState` without resetting `tx.n`.
+    #[total]
+    pub fn rekey_tx(&mut self) -> Result<(), NoiseError>
+        ensures {
+            (self.new.rx ≡ self.old.rx)
+            × (self.new.tx.n ≡ self.old.tx.n)
+            × (self.new.handshake_hash ≡ self.old.handshake_hash)
+        }
+    {
+        self.tx.rekey()
+    }
+
+    /// Rekeys the receive `CipherState` without resetting `rx.n`.
+    #[total]
+    pub fn rekey_rx(&mut self) -> Result<(), NoiseError>
+        ensures {
+            (self.new.tx ≡ self.old.tx)
+            × (self.new.rx.n ≡ self.old.rx.n)
+            × (self.new.handshake_hash ≡ self.old.handshake_hash)
+        }
+    {
+        self.rx.rekey()
+    }
+}

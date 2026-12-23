@@ -1,0 +1,3322 @@
+-- Noise Protocol Framework (Revision 34) — §5.3/§7/§9 HandshakeState, TransportState & Proofs
+-- Covers all 5 patterns: NN, NK, XX, IK, IKpsk2 (including §9.2 PSK e-token MixKey)
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from native.Bool use ltb
+from native.List use drop, length, length-append, take
+from noise_proto.CipherState use
+    CipherState, cipher_state_encrypt_keyed, cipher_state_round_trip, cipher_state_round_trip_keyed,
+    decrypt_with_ad, encrypt_with_ad, has_key, rekey
+from noise_proto.SymmetricState use
+    SymmetricState, decrypt_and_hash, encrypt_and_hash, encrypt_and_hash_ct_len,
+    initialize_symmetric, mix_hash, mix_key, mix_key_and_hash, split, symmetric_state_round_trip
+from noise_proto.Types use
+    Bytes, Cipher, DHLEN, Dh, Hash, InvalidDhOutput, InvalidPatternState, MAX_MESSAGE_LEN,
+    MAX_TRANSPORT_PLAINTEXT_LEN, MessageTooLong, MessageTooShort, MissingKey,
+    NoiseError, Result, TAGLEN, append_assoc, drop_append_len, err, ok,
+    take_append_len
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use Path, ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- Patterns, Roles, and Handshake Tokens (Noise §5.3, §7, §9)
+-- ============================================================================
+
+pub data Pattern : Type 0 where
+  NN : Pattern
+  NK : Pattern
+  XX : Pattern
+  IK : Pattern
+  IKpsk2 : Pattern
+
+pub data Role : Type 0 where
+  Initiator : Role
+  Responder : Role
+
+pub data Token : Type 0 where
+  TokE : Token
+  TokS : Token
+  TokEE : Token
+  TokES : Token
+  TokSE : Token
+  TokSS : Token
+  TokPSK : Token
+
+abbrev pub is_psk_pattern : Pattern → Bool
+is_psk_pattern NN = false
+is_psk_pattern NK = false
+is_psk_pattern XX = false
+is_psk_pattern IK = false
+is_psk_pattern IKpsk2 = true
+
+abbrev pub has_responder_pre_s : Pattern → Bool
+has_responder_pre_s NN = false
+has_responder_pre_s NK = true
+has_responder_pre_s XX = false
+has_responder_pre_s IK = true
+has_responder_pre_s IKpsk2 = true
+
+abbrev pub pattern_messages : Pattern → List (List Token)
+pattern_messages NN = [ [ TokE ], [ TokE, TokEE ] ]
+pattern_messages NK = [ [ TokE, TokES ], [ TokE, TokEE ] ]
+pattern_messages XX = [ [ TokE ], [ TokE, TokEE, TokS, TokES ], [ TokS, TokSE ] ]
+pattern_messages IK = [ [ TokE, TokES, TokS, TokSS ], [ TokE, TokEE, TokSE ] ]
+pattern_messages IKpsk2 = [ [ TokE, TokES, TokS, TokSS ], [ TokE, TokEE, TokSE, TokPSK ] ]
+
+abbrev pub opt_pub : Dh → Option Bytes → Option Bytes
+opt_pub D none = none
+opt_pub D (some priv) = some (D.derive_public priv)
+
+-- ============================================================================
+-- HandshakeState & TransportState Records
+-- ============================================================================
+
+pub record HandshakeState : Type 0 where
+  pub ss : SymmetricState
+  pub s_priv : Option Bytes
+  pub s_pub : Option Bytes
+  pub e_priv : Option Bytes
+  pub e_pub : Option Bytes
+  pub rs : Option Bytes
+  pub re : Option Bytes
+  pub psk : Option Bytes
+  pub pattern : Pattern
+  pub role : Role
+  pub is_psk : Bool
+  pub msg_patterns : List (List Token)
+  pub my_turn : Bool
+  pub finished : Bool
+
+pub record TransportState : Type 0 where
+  pub tx : CipherState
+  pub rx : CipherState
+  pub handshake_hash : Bytes
+
+-- ============================================================================
+-- §5.3 Initialization (unconditional prologue mixing + pre-message mixing)
+-- ============================================================================
+
+unfoldable pub initialize_handshake :
+    Hash → Dh → Pattern → Role → Bytes → Bytes →
+    Option Bytes → Option Bytes → Option Bytes → HandshakeState
+initialize_handshake H D pat role protocol_name prologue s_priv rs_pub psk =
+    let ss0 : SymmetricState = initialize_symmetric H protocol_name in
+    let ss1 : SymmetricState = mix_hash H ss0 prologue in
+    let sp : Option Bytes = opt_pub D s_priv in
+    let ss2 : SymmetricState =
+          cond (has_responder_pre_s pat)
+            (elim role
+              [ Initiator ↦ elim rs_pub [ none ↦ ss1 | some pk ↦ mix_hash H ss1 pk ]
+              | Responder ↦ elim sp [ none ↦ ss1 | some pk ↦ mix_hash H ss1 pk ] ])
+            ss1
+    in
+    let turn0 : Bool = elim role [ Initiator ↦ true | Responder ↦ false ] in
+    record
+      { ss = ss2
+      ; s_priv = s_priv
+      ; s_pub = sp
+      ; e_priv = none
+      ; e_pub = none
+      ; rs = rs_pub
+      ; re = none
+      ; psk = psk
+      ; pattern = pat
+      ; role = role
+      ; is_psk = is_psk_pattern pat
+      ; msg_patterns = pattern_messages pat
+      ; my_turn = turn0
+      ; finished = false
+      }
+
+-- ============================================================================
+-- §5.3 & §9.2 Token Processing (Single-Token + Message-List)
+-- ============================================================================
+
+unfoldable pub dh_mix :
+    Hash → Dh → HandshakeState → Option Bytes → Option Bytes →
+    Result HandshakeState NoiseError
+dh_mix H D hs opriv opub =
+    elim opriv
+      [ none ↦ err MissingKey
+      | some priv ↦
+          elim opub
+            [ none ↦ err MissingKey
+            | some pubk ↦
+                elim (D.dh priv pubk)
+                  [ none ↦ err InvalidDhOutput
+                  | some shared ↦ ok (record hs { ss = mix_key H hs.ss shared }) ] ] ]
+
+unfoldable pub write_token :
+    Cipher → Hash → Dh → HandshakeState → Token → Option Bytes →
+    Result (HandshakeState × Bytes) NoiseError
+write_token C H D hs TokE eph =
+    elim eph
+      [ none ↦ err MissingKey
+      | some ep ↦
+          let ep_pub : Bytes = D.derive_public ep in
+          let ss1 : SymmetricState = mix_hash H hs.ss ep_pub in
+          let ss2 : SymmetricState = cond hs.is_psk (mix_key H ss1 ep_pub) ss1 in
+          ok (record hs { ss = ss2; e_priv = some ep; e_pub = some ep_pub }, ep_pub) ]
+write_token C H D hs TokS eph =
+    elim hs.s_pub
+      [ none ↦ err MissingKey
+      | some sp ↦
+          elim (encrypt_and_hash C H hs.ss sp)
+            [ err p ↦ err p.1
+            | ok p ↦ ok (record hs { ss = p.0 }, p.1) ] ]
+write_token C H D hs TokEE eph =
+    elim (dh_mix H D hs hs.e_priv hs.re)
+      [ err e ↦ err e
+      | ok hs1 ↦ ok (hs1, []) ]
+write_token C H D hs TokES eph =
+    let r : Result HandshakeState NoiseError =
+          elim hs.role
+            [ Initiator ↦ dh_mix H D hs hs.e_priv hs.rs
+            | Responder ↦ dh_mix H D hs hs.s_priv hs.re ]
+    in
+    elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ]
+write_token C H D hs TokSE eph =
+    let r : Result HandshakeState NoiseError =
+          elim hs.role
+            [ Initiator ↦ dh_mix H D hs hs.s_priv hs.re
+            | Responder ↦ dh_mix H D hs hs.e_priv hs.rs ]
+    in
+    elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ]
+write_token C H D hs TokSS eph =
+    elim (dh_mix H D hs hs.s_priv hs.rs)
+      [ err e ↦ err e
+      | ok hs1 ↦ ok (hs1, []) ]
+write_token C H D hs TokPSK eph =
+    elim hs.psk
+      [ none ↦ err MissingKey
+      | some psk_bytes ↦
+          ok (record hs { ss = mix_key_and_hash H hs.ss psk_bytes }, []) ]
+
+unfoldable pub write_tokens :
+    Cipher → Hash → Dh → HandshakeState → List Token → Option Bytes →
+    Result (HandshakeState × Bytes) NoiseError
+write_tokens C H D hs [] eph = ok (hs, [])
+write_tokens C H D hs (t ∷ ts) eph =
+    elim (write_token C H D hs t eph)
+      [ err e ↦ err e
+      | ok p1 ↦
+          elim (write_tokens C H D p1.0 ts eph)
+            [ err e ↦ err e
+            | ok p2 ↦ ok (p2.0, p1.1 ++ p2.1) ] ]
+
+unfoldable pub read_token :
+    Cipher → Hash → Dh → HandshakeState → Token → Bytes →
+    Result (HandshakeState × Bytes) NoiseError
+read_token C H D hs TokE msg =
+    cond (ltb (length msg) DHLEN)
+      (err MessageTooShort)
+      (let re_bytes : Bytes = take DHLEN msg in
+       let rem : Bytes = drop DHLEN msg in
+       let ss1 : SymmetricState = mix_hash H hs.ss re_bytes in
+       let ss2 : SymmetricState = cond hs.is_psk (mix_key H ss1 re_bytes) ss1 in
+       ok (record hs { ss = ss2; re = some re_bytes }, rem))
+read_token C H D hs TokS msg =
+    let need : ℕ = cond (has_key hs.ss.cs) (DHLEN + TAGLEN) DHLEN in
+    cond (ltb (length msg) need)
+      (err MessageTooShort)
+      (let enc_s : Bytes = take need msg in
+       let rem : Bytes = drop need msg in
+       elim (decrypt_and_hash C H hs.ss enc_s)
+         [ err p ↦ err p.1
+         | ok p ↦ ok (record hs { ss = p.0; rs = some p.1 }, rem) ])
+read_token C H D hs TokEE msg =
+    elim (dh_mix H D hs hs.e_priv hs.re)
+      [ err e ↦ err e
+      | ok hs1 ↦ ok (hs1, msg) ]
+read_token C H D hs TokES msg =
+    let r : Result HandshakeState NoiseError =
+          elim hs.role
+            [ Initiator ↦ dh_mix H D hs hs.e_priv hs.rs
+            | Responder ↦ dh_mix H D hs hs.s_priv hs.re ]
+    in
+    elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, msg) ]
+read_token C H D hs TokSE msg =
+    let r : Result HandshakeState NoiseError =
+          elim hs.role
+            [ Initiator ↦ dh_mix H D hs hs.s_priv hs.re
+            | Responder ↦ dh_mix H D hs hs.e_priv hs.rs ]
+    in
+    elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, msg) ]
+read_token C H D hs TokSS msg =
+    elim (dh_mix H D hs hs.s_priv hs.rs)
+      [ err e ↦ err e
+      | ok hs1 ↦ ok (hs1, msg) ]
+read_token C H D hs TokPSK msg =
+    elim hs.psk
+      [ none ↦ err MissingKey
+      | some psk_bytes ↦
+          ok (record hs { ss = mix_key_and_hash H hs.ss psk_bytes }, msg) ]
+
+unfoldable pub read_tokens :
+    Cipher → Hash → Dh → HandshakeState → List Token → Bytes →
+    Result (HandshakeState × Bytes) NoiseError
+read_tokens C H D hs [] msg = ok (hs, msg)
+read_tokens C H D hs (t ∷ ts) msg =
+    elim (read_token C H D hs t msg)
+      [ err e ↦ err e
+      | ok p1 ↦ read_tokens C H D p1.0 ts p1.1 ]
+
+-- ============================================================================
+-- Handshake write_message, read_message, and into_transport (Atomic-on-Error)
+-- ============================================================================
+
+unfoldable pub write_message :
+    Cipher → Hash → Dh → HandshakeState → Option Bytes → Bytes →
+    Result (HandshakeState × Bytes) (HandshakeState × NoiseError)
+write_message C H D hs eph payload =
+    cond hs.finished
+      (err (hs, InvalidPatternState))
+      (cond hs.my_turn
+        (elim hs.msg_patterns
+          [ [] ↦ err (hs, InvalidPatternState)
+          | pat_msg ∷ rest_pats ↦
+              elim (write_tokens C H D hs pat_msg eph)
+                [ err e ↦ err (hs, e)
+                | ok p1 ↦
+                    elim (encrypt_and_hash C H p1.0.ss payload)
+                      [ err e ↦ err (hs, e.1)
+                      | ok p2 ↦
+                          let msg : Bytes = p1.1 ++ p2.1 in
+                          cond (ltb MAX_MESSAGE_LEN (length msg))
+                            (err (hs, MessageTooLong))
+                            (ok
+                              ( record p1.0
+                                  { ss = p2.0
+                                  ; msg_patterns = rest_pats
+                                  ; my_turn = false
+                                  }
+                              , msg
+                              )) ] ] ])
+        (err (hs, InvalidPatternState)))
+
+unfoldable pub read_message :
+    Cipher → Hash → Dh → HandshakeState → Bytes →
+    Result (HandshakeState × Bytes) (HandshakeState × NoiseError)
+read_message C H D hs msg =
+    cond hs.finished
+      (err (hs, InvalidPatternState))
+      (cond hs.my_turn
+        (err (hs, InvalidPatternState))
+        (cond (ltb MAX_MESSAGE_LEN (length msg))
+          (err (hs, MessageTooLong))
+          (elim hs.msg_patterns
+            [ [] ↦ err (hs, InvalidPatternState)
+            | pat_msg ∷ rest_pats ↦
+                elim (read_tokens C H D hs pat_msg msg)
+                  [ err e ↦ err (hs, e)
+                  | ok p1 ↦
+                      elim (decrypt_and_hash C H p1.0.ss p1.1)
+                        [ err e ↦ err (hs, e.1)
+                        | ok p2 ↦
+                            ok
+                              ( record p1.0
+                                  { ss = p2.0
+                                  ; msg_patterns = rest_pats
+                                  ; my_turn = true
+                                  }
+                              , p2.1
+                              ) ] ] ])))
+
+unfoldable pub into_transport :
+    Hash → HandshakeState →
+    Result (HandshakeState × TransportState) (HandshakeState × NoiseError)
+into_transport H hs =
+    cond hs.finished
+      (err (hs, InvalidPatternState))
+      (elim hs.msg_patterns
+        [ [] ↦
+            let sp = split H hs.ss in
+            let ts : TransportState =
+                  elim hs.role
+                    [ Initiator ↦ record { tx = sp.0; rx = sp.1; handshake_hash = sp.2 }
+                    | Responder ↦ record { tx = sp.1; rx = sp.0; handshake_hash = sp.2 } ]
+            in
+            ok (record hs { finished = true }, ts)
+        | _ ∷ _ ↦ err (hs, InvalidPatternState) ])
+
+-- ============================================================================
+-- TransportState Operations
+-- ============================================================================
+
+unfoldable pub transport_write :
+    Cipher → TransportState → Bytes →
+    Result (TransportState × Bytes) (TransportState × NoiseError)
+transport_write C ts pt =
+    elim (encrypt_with_ad C ts.tx [] pt)
+      [ err p ↦ err (ts, p.1)
+      | ok p ↦ ok (record ts { tx = p.0 }, p.1) ]
+
+unfoldable pub transport_read :
+    Cipher → TransportState → Bytes →
+    Result (TransportState × Bytes) (TransportState × NoiseError)
+transport_read C ts ct =
+    elim (decrypt_with_ad C ts.rx [] ct)
+      [ err p ↦ err (ts, p.1)
+      | ok p ↦ ok (record ts { rx = p.0 }, p.1) ]
+
+unfoldable pub transport_rekey_tx :
+    Cipher → TransportState → Result TransportState (TransportState × NoiseError)
+transport_rekey_tx C ts =
+    elim (rekey C ts.tx)
+      [ err p ↦ err (ts, p.1)
+      | ok tx' ↦ ok (record ts { tx = tx' }) ]
+
+unfoldable pub transport_rekey_rx :
+    Cipher → TransportState → Result TransportState (TransportState × NoiseError)
+transport_rekey_rx C ts =
+    elim (rekey C ts.rx)
+      [ err p ↦ err (ts, p.1)
+      | ok rx' ↦ ok (record ts { rx = rx' }) ]
+
+-- ============================================================================
+-- Theorem 1: Turn-Order Soundness & Atomic Rollback
+-- ============================================================================
+
+pub write_on_read_turn_fails :
+    (C : Cipher) (H : Hash) (D : Dh) (hs : HandshakeState) (eph : Option Bytes) (pt : Bytes) →
+    hs.my_turn ≡ false →
+    write_message C H D hs eph pt ≡ err (hs, InvalidPatternState)
+unfolding write_message
+write_on_read_turn_fails C H D hs eph pt ht =
+    simp ht (elim hs.finished as (λ b. cond b (err (hs, InvalidPatternState)) (err (hs, InvalidPatternState)) ≡ err (hs, InvalidPatternState))
+      [ false ↦ refl
+      | true ↦ refl ])
+
+pub read_on_write_turn_fails :
+    (C : Cipher) (H : Hash) (D : Dh) (hs : HandshakeState) (msg : Bytes) →
+    hs.my_turn ≡ true →
+    read_message C H D hs msg ≡ err (hs, InvalidPatternState)
+unfolding read_message
+read_on_write_turn_fails C H D hs msg ht =
+    simp ht (elim hs.finished as (λ b. cond b (err (hs, InvalidPatternState)) (err (hs, InvalidPatternState)) ≡ err (hs, InvalidPatternState))
+      [ false ↦ refl
+      | true ↦ refl ])
+
+pub write_message_atomic_rollback :
+    (C : Cipher) (H : Hash) (D : Dh) (hs hs' : HandshakeState)
+    (eph : Option Bytes) (pt : Bytes) (e : NoiseError) →
+    write_message C H D hs eph pt ≡ err (hs', e) →
+    hs' ≡ hs
+unfolding write_message
+write_message_atomic_rollback C H D hs hs' eph pt e h =
+    go_fin hs.finished hs.my_turn hs.msg_patterns h
+  where
+    go_fin :
+        (fin turn : Bool) (pats : List (List Token)) →
+        Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+          (cond fin
+            (err (hs, InvalidPatternState))
+            (cond turn
+              (elim pats
+                [ [] ↦ err (hs, InvalidPatternState)
+                | pat_msg ∷ rest_pats ↦
+                    elim (write_tokens C H D hs pat_msg eph)
+                      [ err e1 ↦ err (hs, e1)
+                      | ok p1 ↦
+                          elim (encrypt_and_hash C H p1.0.ss pt)
+                            [ err e2 ↦ err (hs, e2.1)
+                            | ok p2 ↦
+                                let msg : Bytes = p1.1 ++ p2.1 in
+                                cond (ltb MAX_MESSAGE_LEN (length msg))
+                                  (err (hs, MessageTooLong))
+                                  (ok
+                                    ( record p1.0
+                                        { ss = p2.0
+                                        ; msg_patterns = rest_pats
+                                        ; my_turn = false
+                                        }
+                                    , msg
+                                    )) ] ] ])
+              (err (hs, InvalidPatternState))))
+          (err (hs', e)) →
+        hs' ≡ hs
+    go_fin true turn pats h1 = grind_qf
+    go_fin false false pats h1 = grind_qf
+    go_fin false true [] h1 = grind_qf
+    go_fin false true (pat_msg ∷ rest_pats) h1 =
+        go_wt (write_tokens C H D hs pat_msg eph) h1
+      where
+        go_wt :
+            (r1 : Result (HandshakeState × Bytes) NoiseError) →
+            Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+              (elim r1
+                [ err e1 ↦ err (hs, e1)
+                | ok p1 ↦
+                    elim (encrypt_and_hash C H p1.0.ss pt)
+                      [ err e2 ↦ err (hs, e2.1)
+                      | ok p2 ↦
+                          let msg : Bytes = p1.1 ++ p2.1 in
+                          cond (ltb MAX_MESSAGE_LEN (length msg))
+                            (err (hs, MessageTooLong))
+                            (ok
+                              ( record p1.0
+                                  { ss = p2.0
+                                  ; msg_patterns = rest_pats
+                                  ; my_turn = false
+                                  }
+                              , msg
+                              )) ] ])
+              (err (hs', e)) →
+            hs' ≡ hs
+        go_wt (err e1) h2 = grind_qf
+        go_wt (ok p1) h2 = go_eh (encrypt_and_hash C H p1.0.ss pt) h2
+          where
+            go_eh :
+                (r2 : Result (SymmetricState × Bytes) (SymmetricState × NoiseError)) →
+                Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+                  (elim r2
+                    [ err e2 ↦ err (hs, e2.1)
+                    | ok p2 ↦
+                        let msg : Bytes = p1.1 ++ p2.1 in
+                        cond (ltb MAX_MESSAGE_LEN (length msg))
+                          (err (hs, MessageTooLong))
+                          (ok
+                            ( record p1.0
+                                { ss = p2.0
+                                ; msg_patterns = rest_pats
+                                ; my_turn = false
+                                }
+                            , msg
+                            )) ])
+                  (err (hs', e)) →
+                hs' ≡ hs
+            go_eh (err e2) h3 = grind_qf
+            go_eh (ok p2) h3 = grind_qf
+
+pub read_message_atomic_rollback :
+    (C : Cipher) (H : Hash) (D : Dh) (hs hs' : HandshakeState)
+    (msg : Bytes) (e : NoiseError) →
+    read_message C H D hs msg ≡ err (hs', e) →
+    hs' ≡ hs
+unfolding read_message
+read_message_atomic_rollback C H D hs hs' msg e h =
+    go_fin hs.finished hs.my_turn (ltb MAX_MESSAGE_LEN (length msg)) hs.msg_patterns h
+  where
+    go_fin :
+        (fin turn toolong : Bool) (pats : List (List Token)) →
+        Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+          (cond fin
+            (err (hs, InvalidPatternState))
+            (cond turn
+              (err (hs, InvalidPatternState))
+              (cond toolong
+                (err (hs, MessageTooLong))
+                (elim pats
+                  [ [] ↦ err (hs, InvalidPatternState)
+                  | pat_msg ∷ rest_pats ↦
+                      elim (read_tokens C H D hs pat_msg msg)
+                        [ err e1 ↦ err (hs, e1)
+                        | ok p1 ↦
+                            elim (decrypt_and_hash C H p1.0.ss p1.1)
+                              [ err e2 ↦ err (hs, e2.1)
+                              | ok p2 ↦
+                                  ok
+                                    ( record p1.0
+                                        { ss = p2.0
+                                        ; msg_patterns = rest_pats
+                                        ; my_turn = true
+                                        }
+                                    , p2.1
+                                    ) ] ] ]))))
+          (err (hs', e)) →
+        hs' ≡ hs
+    go_fin true turn toolong pats h1 = grind_qf
+    go_fin false true toolong pats h1 = grind_qf
+    go_fin false false true pats h1 = grind_qf
+    go_fin false false false [] h1 = grind_qf
+    go_fin false false false (pat_msg ∷ rest_pats) h1 =
+        go_rt (read_tokens C H D hs pat_msg msg) h1
+      where
+        go_rt :
+            (r1 : Result (HandshakeState × Bytes) NoiseError) →
+            Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+              (elim r1
+                [ err e1 ↦ err (hs, e1)
+                | ok p1 ↦
+                    elim (decrypt_and_hash C H p1.0.ss p1.1)
+                      [ err e2 ↦ err (hs, e2.1)
+                      | ok p2 ↦
+                          ok
+                            ( record p1.0
+                                { ss = p2.0
+                                ; msg_patterns = rest_pats
+                                ; my_turn = true
+                                }
+                            , p2.1
+                            ) ] ])
+              (err (hs', e)) →
+            hs' ≡ hs
+        go_rt (err e1) h2 = grind_qf
+        go_rt (ok p1) h2 = go_dh (decrypt_and_hash C H p1.0.ss p1.1) h2
+          where
+            go_dh :
+                (r2 : Result (SymmetricState × Bytes) (SymmetricState × NoiseError)) →
+                Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+                  (elim r2
+                    [ err e2 ↦ err (hs, e2.1)
+                    | ok p2 ↦
+                        ok
+                          ( record p1.0
+                              { ss = p2.0
+                              ; msg_patterns = rest_pats
+                              ; my_turn = true
+                              }
+                          , p2.1
+                          ) ])
+                  (err (hs', e)) →
+                hs' ≡ hs
+            go_dh (err e2) h3 = grind_qf
+            go_dh (ok p2) h3 = absurd (cc h3)
+
+-- ============================================================================
+-- Theorem 2: Post-Split Non-Reuse & Completion Guard
+-- ============================================================================
+
+pub into_transport_requires_complete :
+    (H : Hash) (hs : HandshakeState) (pat_msg : List Token) (rest : List (List Token)) →
+    hs.msg_patterns ≡ pat_msg ∷ rest →
+    into_transport H hs ≡ err (hs, InvalidPatternState)
+unfolding into_transport
+into_transport_requires_complete H hs pat_msg rest hp =
+    simp hp
+      (elim hs.finished as
+        (λ b. cond b (err (hs, InvalidPatternState)) (err (hs, InvalidPatternState))
+              ≡ err (hs, InvalidPatternState))
+        [ false ↦ refl
+        | true ↦ refl ])
+
+pub into_transport_marks_finished :
+    (H : Hash) (hs hs' : HandshakeState) (ts : TransportState) →
+    into_transport H hs ≡ ok (hs', ts) →
+    (hs'.finished ≡ true) × (hs.finished ≡ false) × (hs.msg_patterns ≡ [])
+unfolding into_transport
+into_transport_marks_finished H hs hs' ts h =
+    go hs.finished hs.msg_patterns refl refl h
+  where
+    go :
+        (fin : Bool) (pats : List (List Token)) →
+        hs.finished ≡ fin →
+        hs.msg_patterns ≡ pats →
+        Path (Result (HandshakeState × TransportState) (HandshakeState × NoiseError))
+          (cond fin
+            (err (hs, InvalidPatternState))
+            (elim pats
+              [ [] ↦
+                  let sp = split H hs.ss in
+                  let t : TransportState =
+                        elim hs.role
+                          [ Initiator ↦ record { tx = sp.0; rx = sp.1; handshake_hash = sp.2 }
+                          | Responder ↦ record { tx = sp.1; rx = sp.0; handshake_hash = sp.2 } ]
+                  in
+                  ok (record hs { finished = true }, t)
+              | _ ∷ _ ↦ err (hs, InvalidPatternState) ]))
+          (ok (hs', ts)) →
+        (hs'.finished ≡ true) × (hs.finished ≡ false) × (hs.msg_patterns ≡ [])
+    go true pats hf hp h1 = absurd (cc h1)
+    go false (p ∷ ps) hf hp h1 = absurd (cc h1)
+    go false [] hf hp h1 =
+        let hs'_eq : hs' ≡ record hs { finished = true } = grind_qf in
+        (rw hs'_eq refl, hf, hp)
+
+pub post_split_non_reuse :
+    (C : Cipher) (H : Hash) (D : Dh) (hs : HandshakeState)
+    (eph : Option Bytes) (pt msg : Bytes) →
+    hs.finished ≡ true →
+    (into_transport H hs ≡ err (hs, InvalidPatternState))
+    × (write_message C H D hs eph pt ≡ err (hs, InvalidPatternState))
+    × (read_message C H D hs msg ≡ err (hs, InvalidPatternState))
+unfolding into_transport write_message read_message
+post_split_non_reuse C H D hs eph pt msg hfin =
+    (rw hfin refl, rw hfin refl, rw hfin refl)
+
+-- ============================================================================
+-- Sync Invariant & Token-by-Token Simulation Lemmas
+-- ============================================================================
+
+pub opt_pub_some :
+    (D : Dh) (o : Option Bytes) (pk : Bytes) →
+    opt_pub D o ≡ some pk →
+    (priv : Bytes) × (o ≡ some priv) × (D.derive_public priv ≡ pk)
+opt_pub_some D none pk h = absurd (cc h)
+opt_pub_some D (some priv) pk h = (priv, refl, cc h)
+
+pub record Synced (D : Dh) (hsI hsR : HandshakeState) : Type 0 where
+  pub ss_eq : hsI.ss ≡ hsR.ss
+  pub role_I : hsI.role ≡ Initiator
+  pub role_R : hsR.role ≡ Responder
+  pub psk_flag_eq : hsI.is_psk ≡ hsR.is_psk
+  pub psk_eq : hsI.psk ≡ hsR.psk
+  pub sI_pub_ok : hsI.s_pub ≡ opt_pub D hsI.s_priv
+  pub sR_pub_ok : hsR.s_pub ≡ opt_pub D hsR.s_priv
+  pub eI_pub_ok : hsI.e_pub ≡ opt_pub D hsI.e_priv
+  pub eR_pub_ok : hsR.e_pub ≡ opt_pub D hsR.e_priv
+  pub reI_eq : hsI.re ≡ hsR.e_pub
+  pub reR_eq : hsR.re ≡ hsI.e_pub
+
+-- Helper: a single DH exchange between Initiator's key `oA` and Responder's key `oB`
+-- produces identical results on both sides via `D.dh_comm`.
+pub dh_mix_comm :
+    (H : Hash) (D : Dh) (hsI hsR : HandshakeState)
+    (oPrivI oPubR oPrivR oPubI : Option Bytes) (hsI1 : HandshakeState) →
+    hsI.ss ≡ hsR.ss →
+    oPubR ≡ opt_pub D oPrivR →
+    oPubI ≡ opt_pub D oPrivI →
+    dh_mix H D hsI oPrivI oPubR ≡ ok hsI1 →
+    (hsR1 : HandshakeState)
+    × (dh_mix H D hsR oPrivR oPubI ≡ ok hsR1)
+    × (hsI1.ss ≡ hsR1.ss)
+    × (hsI1.s_priv ≡ hsI.s_priv) × (hsI1.s_pub ≡ hsI.s_pub)
+    × (hsI1.e_priv ≡ hsI.e_priv) × (hsI1.e_pub ≡ hsI.e_pub)
+    × (hsI1.rs ≡ hsI.rs) × (hsI1.re ≡ hsI.re)
+    × (hsI1.psk ≡ hsI.psk) × (hsI1.role ≡ hsI.role)
+    × (hsI1.is_psk ≡ hsI.is_psk)
+    × (hsR1 ≡ record hsR { ss = hsI1.ss })
+unfolding dh_mix
+dh_mix_comm H D hsI hsR none oPubR oPrivR oPubI hsI1 hss hR hI hdm = absurd (cc hdm)
+dh_mix_comm H D hsI hsR (some a) oPubR none oPubI hsI1 hss hR hI hdm =
+    absurd (cc (rw hR at hdm))
+dh_mix_comm H D hsI hsR (some a) oPubR (some b) oPubI hsI1 hss hR hI hdm =
+    go (D.dh a (D.derive_public b)) refl hdm
+  where
+    go :
+        (r : Option Bytes) →
+        D.dh a (D.derive_public b) ≡ r →
+        Path (Result HandshakeState NoiseError)
+          (elim oPubR
+            [ none ↦ err MissingKey
+            | some pubk ↦
+                elim (D.dh a pubk)
+                  [ none ↦ err InvalidDhOutput
+                  | some shared ↦ ok (record hsI { ss = mix_key H hsI.ss shared }) ] ])
+          (ok hsI1) →
+        (hsR1 : HandshakeState)
+        × (elim oPubI
+            [ none ↦ err MissingKey
+            | some pubk ↦
+                elim (D.dh b pubk)
+                  [ none ↦ err InvalidDhOutput
+                  | some shared ↦ ok (record hsR { ss = mix_key H hsR.ss shared }) ] ]
+           ≡ ok hsR1)
+        × (hsI1.ss ≡ hsR1.ss)
+        × (hsI1.s_priv ≡ hsI.s_priv) × (hsI1.s_pub ≡ hsI.s_pub)
+        × (hsI1.e_priv ≡ hsI.e_priv) × (hsI1.e_pub ≡ hsI.e_pub)
+        × (hsI1.rs ≡ hsI.rs) × (hsI1.re ≡ hsI.re)
+        × (hsI1.psk ≡ hsI.psk) × (hsI1.role ≡ hsI.role)
+        × (hsI1.is_psk ≡ hsI.is_psk)
+        × (hsR1 ≡ record hsR { ss = hsI1.ss })
+    go none hr h1 =
+        let h2 : Path (Result HandshakeState NoiseError) (err InvalidDhOutput) (ok hsI1) =
+              rw (hR, hr) at h1
+        in
+        absurd (cc h2)
+    go (some sh) hr h1 =
+        let h2 : Path (Result HandshakeState NoiseError)
+                   (ok (record hsI { ss = mix_key H hsI.ss sh })) (ok hsI1) =
+              rw (hR, hr) at h1
+        in
+        let hsI1_eq : hsI1 ≡ record hsI { ss = mix_key H hsI.ss sh } = cc h2 in
+        let hsR1 : HandshakeState = record hsR { ss = mix_key H hsR.ss sh } in
+        let comm : D.dh b (D.derive_public a) ≡ some sh = sym (D.dh_comm a b) ∙ hr in
+        let r_ok :
+              elim oPubI
+                [ none ↦ err MissingKey
+                | some pubk ↦
+                    elim (D.dh b pubk)
+                      [ none ↦ err InvalidDhOutput
+                      | some shared ↦ ok (record hsR { ss = mix_key H hsR.ss shared }) ] ]
+              ≡ ok hsR1 =
+              rw (hI, comm) refl
+        in
+        ( hsR1
+        , r_ok
+        , rw (hsI1_eq, hss) refl
+        , rw hsI1_eq refl
+        , rw hsI1_eq refl
+        , rw hsI1_eq refl
+        , rw hsI1_eq refl
+        , rw hsI1_eq refl
+        , rw hsI1_eq refl
+        , rw hsI1_eq refl
+        , rw hsI1_eq refl
+        , rw hsI1_eq refl
+        , rw (hsI1_eq, hss) refl
+        )
+
+-- Reverse direction of dh_mix_comm (when Responder writes and Initiator reads)
+pub dh_mix_comm_rev :
+    (H : Hash) (D : Dh) (hsI hsR : HandshakeState)
+    (oPrivI oPubR oPrivR oPubI : Option Bytes) (hsR1 : HandshakeState) →
+    hsI.ss ≡ hsR.ss →
+    oPubR ≡ opt_pub D oPrivR →
+    oPubI ≡ opt_pub D oPrivI →
+    dh_mix H D hsR oPrivR oPubI ≡ ok hsR1 →
+    (hsI1 : HandshakeState)
+    × (dh_mix H D hsI oPrivI oPubR ≡ ok hsI1)
+    × (hsI1.ss ≡ hsR1.ss)
+    × (hsR1.s_priv ≡ hsR.s_priv) × (hsR1.s_pub ≡ hsR.s_pub)
+    × (hsR1.e_priv ≡ hsR.e_priv) × (hsR1.e_pub ≡ hsR.e_pub)
+    × (hsR1.rs ≡ hsR.rs) × (hsR1.re ≡ hsR.re)
+    × (hsR1.psk ≡ hsR.psk) × (hsR1.role ≡ hsR.role)
+    × (hsR1.is_psk ≡ hsR.is_psk)
+    × (hsI1 ≡ record hsI { ss = hsR1.ss })
+dh_mix_comm_rev H D hsI hsR oPrivI oPubR oPrivR oPubI hsR1 hss hR hI hdm =
+    let res = dh_mix_comm H D hsR hsI oPrivR oPubI oPrivI oPubR hsR1 (sym hss) hI hR hdm in
+    ( res.0, res.1, sym res.2, res.3, res.4, res.5, res.6, res.7, res.8, res.9, res.10, res.11
+    , res.12 )
+
+-- Token-level sync: Initiator writes token, Responder reads token from (tok_out ++ tail)
+-- Returns synced states + preserved static-key knowledge flags
+pub sync_token_I_to_R :
+    (C : Cipher) (H : Hash) (D : Dh) (hsI hsR hsI' : HandshakeState)
+    (t : Token) (eph : Option Bytes) (tok_out tail : Bytes) →
+    Synced D hsI hsR →
+    (t ≡ TokES → hsI.rs ≡ hsR.s_pub) →
+    (t ≡ TokSE → hsR.rs ≡ hsI.s_pub) →
+    (t ≡ TokSS → (hsI.rs ≡ hsR.s_pub) × (hsR.rs ≡ hsI.s_pub)) →
+    write_token C H D hsI t eph ≡ ok (hsI', tok_out) →
+    (hsR' : HandshakeState)
+    × (read_token C H D hsR t (tok_out ++ tail) ≡ ok (hsR', tail))
+    × Synced D hsI' hsR'
+    × (hsI'.rs ≡ hsI.rs)
+    × (t ≡ TokS → hsR'.rs ≡ hsI'.s_pub)
+    × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+    × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+unfolding write_token read_token
+sync_token_I_to_R C H D hsI hsR hsI' TokE none tok_out tail sy hes hse hss hw =
+    absurd (cc hw)
+sync_token_I_to_R C H D hsI hsR hsI' TokE (some ep) tok_out tail sy hes hse hss hw =
+    let ep_pub : Bytes = D.derive_public ep in
+    let ss1 : SymmetricState = mix_hash H hsI.ss ep_pub in
+    let ss2 : SymmetricState = cond hsI.is_psk (mix_key H ss1 ep_pub) ss1 in
+    let hsI'_eq : hsI' ≡ record hsI { ss = ss2; e_priv = some ep; e_pub = some ep_pub } =
+          grind_qf
+    in
+    let out_eq : tok_out ≡ ep_pub = grind_qf in
+    let len_ep : length ep_pub ≡ DHLEN = D.pub_len ep in
+    let len_app : length (ep_pub ++ tail) ≡ length ep_pub + length tail =
+          length-append ep_pub tail
+    in
+    let not_short : ltb (length (ep_pub ++ tail)) DHLEN ≡ false =
+          grind_qf (len_ep, len_app)
+    in
+    let tk : take DHLEN (ep_pub ++ tail) ≡ ep_pub = take_append_len DHLEN ep_pub tail len_ep in
+    let dr : drop DHLEN (ep_pub ++ tail) ≡ tail = drop_append_len DHLEN ep_pub tail len_ep in
+    let ss1R : SymmetricState = mix_hash H hsR.ss ep_pub in
+    let ss2R : SymmetricState = cond hsR.is_psk (mix_key H ss1R ep_pub) ss1R in
+    let hsR' : HandshakeState = record hsR { ss = ss2R; re = some ep_pub } in
+    let hr : read_token C H D hsR TokE (tok_out ++ tail) ≡ ok (hsR', tail) =
+          unfold read_token in rw (out_eq, not_short, tk, dr) refl
+    in
+    let sy' : Synced D hsI' hsR' =
+          record
+            { ss_eq = rw (hsI'_eq, sy.ss_eq, sy.psk_flag_eq) refl
+            ; role_I = rw hsI'_eq sy.role_I
+            ; role_R = sy.role_R
+            ; psk_flag_eq = rw hsI'_eq sy.psk_flag_eq
+            ; psk_eq = rw hsI'_eq sy.psk_eq
+            ; sI_pub_ok = rw hsI'_eq sy.sI_pub_ok
+            ; sR_pub_ok = sy.sR_pub_ok
+            ; eI_pub_ok = rw hsI'_eq refl
+            ; eR_pub_ok = sy.eR_pub_ok
+            ; reI_eq = rw hsI'_eq sy.reI_eq
+            ; reR_eq = rw hsI'_eq refl
+            }
+    in
+    ( hsR'
+    , hr
+    , sy'
+    , rw hsI'_eq refl
+    , λ h. absurd (cc h)
+    , λ h. rw hsI'_eq h
+    , λ h. rw hsI'_eq h
+    )
+sync_token_I_to_R C H D hsI hsR hsI' TokS eph tok_out tail sy hes hse hss hw =
+    go_sp hsI.s_pub refl hw
+  where
+    go_sp :
+        (osp : Option Bytes) →
+        hsI.s_pub ≡ osp →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim osp
+            [ none ↦ err MissingKey
+            | some sp ↦
+                elim (encrypt_and_hash C H hsI.ss sp)
+                  [ err p ↦ err p.1
+                  | ok p ↦ ok (record hsI { ss = p.0 }, p.1) ] ])
+          (ok (hsI', tok_out)) →
+        (hsR' : HandshakeState)
+        × (read_token C H D hsR TokS (tok_out ++ tail) ≡ ok (hsR', tail))
+        × Synced D hsI' hsR'
+        × (hsI'.rs ≡ hsI.rs)
+        × (TokS ≡ TokS → hsR'.rs ≡ hsI'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go_sp none hsp h1 = absurd (cc h1)
+    go_sp (some sp) hsp h1 =
+        go_eh (encrypt_and_hash C H hsI.ss sp) refl h1
+      where
+        go_eh :
+            (r : Result (SymmetricState × Bytes) (SymmetricState × NoiseError)) →
+            encrypt_and_hash C H hsI.ss sp ≡ r →
+            Path (Result (HandshakeState × Bytes) NoiseError)
+              (elim r
+                [ err p ↦ err p.1
+                | ok p ↦ ok (record hsI { ss = p.0 }, p.1) ])
+              (ok (hsI', tok_out)) →
+            (hsR' : HandshakeState)
+            × (read_token C H D hsR TokS (tok_out ++ tail) ≡ ok (hsR', tail))
+            × Synced D hsI' hsR'
+            × (hsI'.rs ≡ hsI.rs)
+            × (TokS ≡ TokS → hsR'.rs ≡ hsI'.s_pub)
+            × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+            × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+        go_eh (err p) hr h2 = absurd (cc h2)
+        go_eh (ok p) hr h2 =
+            let hsI'_eq : hsI' ≡ record hsI { ss = p.0 } = grind_qf in
+            let out_eq : tok_out ≡ p.1 = grind_qf in
+            let priv_info = opt_pub_some D hsI.s_priv sp (sym sy.sI_pub_ok ∙ hsp) in
+            let len_sp : length sp ≡ DHLEN = rw (← priv_info.2) (D.pub_len priv_info.0) in
+            let len_ct : length p.1 ≡ cond (has_key hsI.ss.cs) (length sp + TAGLEN) (length sp) =
+                  encrypt_and_hash_ct_len C H hsI.ss p.0 sp p.1 hr
+            in
+            let need : ℕ = cond (has_key hsR.ss.cs) (DHLEN + TAGLEN) DHLEN in
+            let len_ct_need : length p.1 ≡ need = rw (len_sp, sy.ss_eq) at len_ct in
+            let len_app : length (p.1 ++ tail) ≡ length p.1 + length tail =
+                  length-append p.1 tail
+            in
+            let not_short : ltb (length (p.1 ++ tail)) need ≡ false =
+                  grind_qf (len_ct_need, len_app)
+            in
+            let tk : take need (p.1 ++ tail) ≡ p.1 = take_append_len need p.1 tail len_ct_need in
+            let dr : drop need (p.1 ++ tail) ≡ tail = drop_append_len need p.1 tail len_ct_need in
+            let hdec : decrypt_and_hash C H hsR.ss p.1 ≡ ok (p.0, sp) =
+                  rw (← sy.ss_eq) (symmetric_state_round_trip C H hsI.ss p.0 sp p.1 hr)
+            in
+            let hsR' : HandshakeState = record hsR { ss = p.0; rs = some sp } in
+            let hr_read : read_token C H D hsR TokS (tok_out ++ tail) ≡ ok (hsR', tail) =
+                  unfold read_token in rw (out_eq, not_short, tk, dr, hdec) refl
+            in
+            let sy' : Synced D hsI' hsR' =
+                  record
+                    { ss_eq = rw hsI'_eq refl
+                    ; role_I = rw hsI'_eq sy.role_I
+                    ; role_R = sy.role_R
+                    ; psk_flag_eq = rw hsI'_eq sy.psk_flag_eq
+                    ; psk_eq = rw hsI'_eq sy.psk_eq
+                    ; sI_pub_ok = rw hsI'_eq sy.sI_pub_ok
+                    ; sR_pub_ok = sy.sR_pub_ok
+                    ; eI_pub_ok = rw hsI'_eq sy.eI_pub_ok
+                    ; eR_pub_ok = sy.eR_pub_ok
+                    ; reI_eq = rw hsI'_eq sy.reI_eq
+                    ; reR_eq = rw hsI'_eq sy.reR_eq
+                    }
+            in
+            ( hsR'
+            , hr_read
+            , sy'
+            , rw hsI'_eq refl
+            , λ _. rw (hsI'_eq, hsp) refl
+            , λ _. rw (hsI'_eq, hsp) refl
+            , λ h. rw hsI'_eq h
+            )
+sync_token_I_to_R C H D hsI hsR hsI' TokEE eph tok_out tail sy hes hse hss hw =
+    go (dh_mix H D hsI hsI.e_priv hsI.re) refl hw
+  where
+    go :
+        (r : Result HandshakeState NoiseError) →
+        dh_mix H D hsI hsI.e_priv hsI.re ≡ r →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+          (ok (hsI', tok_out)) →
+        (hsR' : HandshakeState)
+        × (read_token C H D hsR TokEE (tok_out ++ tail) ≡ ok (hsR', tail))
+        × Synced D hsI' hsR'
+        × (hsI'.rs ≡ hsI.rs)
+        × (TokEE ≡ TokS → hsR'.rs ≡ hsI'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go (err e) hr h1 = absurd (cc h1)
+    go (ok hs1) hr h1 =
+        let hsI'_eq : hsI' ≡ hs1 = grind_qf in
+        let out_eq : tok_out ≡ [] = grind_qf in
+        let c = dh_mix_comm H D hsI hsR hsI.e_priv hsI.re hsR.e_priv hsR.re hs1
+                  sy.ss_eq (sy.reI_eq ∙ sy.eR_pub_ok) (sy.reR_eq ∙ sy.eI_pub_ok) hr
+        in
+        let hsR' : HandshakeState = c.0 in
+        let hr_read : read_token C H D hsR TokEE (tok_out ++ tail) ≡ ok (hsR', tail) =
+              unfold read_token in rw (out_eq, c.1) refl
+        in
+        let sy' : Synced D hsI' hsR' =
+              record
+                { ss_eq = rw hsI'_eq c.2
+                ; role_I = rw (hsI'_eq, c.10) sy.role_I
+                ; role_R = rw c.12 sy.role_R
+                ; psk_flag_eq = rw (hsI'_eq, c.11, c.12) sy.psk_flag_eq
+                ; psk_eq = rw (hsI'_eq, c.9, c.12) sy.psk_eq
+                ; sI_pub_ok = rw (hsI'_eq, c.3, c.4) sy.sI_pub_ok
+                ; sR_pub_ok = rw c.12 sy.sR_pub_ok
+                ; eI_pub_ok = rw (hsI'_eq, c.5, c.6) sy.eI_pub_ok
+                ; eR_pub_ok = rw c.12 sy.eR_pub_ok
+                ; reI_eq = rw (hsI'_eq, c.8, c.12) sy.reI_eq
+                ; reR_eq = rw (hsI'_eq, c.6, c.12) sy.reR_eq
+                }
+        in
+        ( hsR'
+        , hr_read
+        , sy'
+        , rw (hsI'_eq, c.7) refl
+        , λ h. absurd (cc h)
+        , λ h. rw (hsI'_eq, c.4, c.12) h
+        , λ h. rw (hsI'_eq, c.7, c.12) h
+        )
+sync_token_I_to_R C H D hsI hsR hsI' TokES eph tok_out tail sy hes hse hss hw =
+    let hw1 : Path (Result (HandshakeState × Bytes) NoiseError)
+                (elim (dh_mix H D hsI hsI.e_priv hsI.rs) [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+                (ok (hsI', tok_out)) =
+          sym
+            (ap
+              (λ rl.
+                elim
+                  (elim rl as (λ _. Result HandshakeState NoiseError)
+                    [ Initiator ↦ dh_mix H D hsI hsI.e_priv hsI.rs
+                    | Responder ↦ dh_mix H D hsI hsI.s_priv hsI.re ])
+                  as (λ _. Result (HandshakeState × Bytes) NoiseError)
+                  [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+              sy.role_I)
+          ∙ hw
+    in
+    go (dh_mix H D hsI hsI.e_priv hsI.rs) refl hw1
+  where
+    go :
+        (r : Result HandshakeState NoiseError) →
+        dh_mix H D hsI hsI.e_priv hsI.rs ≡ r →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+          (ok (hsI', tok_out)) →
+        (hsR' : HandshakeState)
+        × (read_token C H D hsR TokES (tok_out ++ tail) ≡ ok (hsR', tail))
+        × Synced D hsI' hsR'
+        × (hsI'.rs ≡ hsI.rs)
+        × (TokES ≡ TokS → hsR'.rs ≡ hsI'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go (err e) hr h1 = absurd (cc h1)
+    go (ok hs1) hr h1 =
+        let hsI'_eq : hsI' ≡ hs1 = grind_qf in
+        let out_eq : tok_out ≡ [] = grind_qf in
+        let c = dh_mix_comm H D hsI hsR hsI.e_priv hsI.rs hsR.s_priv hsR.re hs1
+                  sy.ss_eq (hes refl ∙ sy.sR_pub_ok) (sy.reR_eq ∙ sy.eI_pub_ok) hr
+        in
+        let hsR' : HandshakeState = c.0 in
+        let hr_read : read_token C H D hsR TokES (tok_out ++ tail) ≡ ok (hsR', tail) =
+              unfold read_token in simp (out_eq, sy.role_R, c.1)
+        in
+        let sy' : Synced D hsI' hsR' =
+              record
+                { ss_eq = rw hsI'_eq c.2
+                ; role_I = rw (hsI'_eq, c.10) sy.role_I
+                ; role_R = rw c.12 sy.role_R
+                ; psk_flag_eq = rw (hsI'_eq, c.11, c.12) sy.psk_flag_eq
+                ; psk_eq = rw (hsI'_eq, c.9, c.12) sy.psk_eq
+                ; sI_pub_ok = rw (hsI'_eq, c.3, c.4) sy.sI_pub_ok
+                ; sR_pub_ok = rw c.12 sy.sR_pub_ok
+                ; eI_pub_ok = rw (hsI'_eq, c.5, c.6) sy.eI_pub_ok
+                ; eR_pub_ok = rw c.12 sy.eR_pub_ok
+                ; reI_eq = rw (hsI'_eq, c.8, c.12) sy.reI_eq
+                ; reR_eq = rw (hsI'_eq, c.6, c.12) sy.reR_eq
+                }
+        in
+        ( hsR'
+        , hr_read
+        , sy'
+        , rw (hsI'_eq, c.7) refl
+        , λ h. absurd (cc h)
+        , λ h. rw (hsI'_eq, c.4, c.12) h
+        , λ h. rw (hsI'_eq, c.7, c.12) h
+        )
+sync_token_I_to_R C H D hsI hsR hsI' TokSE eph tok_out tail sy hes hse hss hw =
+    let hw1 : Path (Result (HandshakeState × Bytes) NoiseError)
+                (elim (dh_mix H D hsI hsI.s_priv hsI.re) [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+                (ok (hsI', tok_out)) =
+          sym
+            (ap
+              (λ rl.
+                elim
+                  (elim rl as (λ _. Result HandshakeState NoiseError)
+                    [ Initiator ↦ dh_mix H D hsI hsI.s_priv hsI.re
+                    | Responder ↦ dh_mix H D hsI hsI.e_priv hsI.rs ])
+                  as (λ _. Result (HandshakeState × Bytes) NoiseError)
+                  [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+              sy.role_I)
+          ∙ hw
+    in
+    go (dh_mix H D hsI hsI.s_priv hsI.re) refl hw1
+  where
+    go :
+        (r : Result HandshakeState NoiseError) →
+        dh_mix H D hsI hsI.s_priv hsI.re ≡ r →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+          (ok (hsI', tok_out)) →
+        (hsR' : HandshakeState)
+        × (read_token C H D hsR TokSE (tok_out ++ tail) ≡ ok (hsR', tail))
+        × Synced D hsI' hsR'
+        × (hsI'.rs ≡ hsI.rs)
+        × (TokSE ≡ TokS → hsR'.rs ≡ hsI'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go (err e) hr h1 = absurd (cc h1)
+    go (ok hs1) hr h1 =
+        let hsI'_eq : hsI' ≡ hs1 = grind_qf in
+        let out_eq : tok_out ≡ [] = grind_qf in
+        let c = dh_mix_comm H D hsI hsR hsI.s_priv hsI.re hsR.e_priv hsR.rs hs1
+                  sy.ss_eq (sy.reI_eq ∙ sy.eR_pub_ok) (hse refl ∙ sy.sI_pub_ok) hr
+        in
+        let hsR' : HandshakeState = c.0 in
+        let hr_read : read_token C H D hsR TokSE (tok_out ++ tail) ≡ ok (hsR', tail) =
+              unfold read_token in simp (out_eq, sy.role_R, c.1)
+        in
+        let sy' : Synced D hsI' hsR' =
+              record
+                { ss_eq = rw hsI'_eq c.2
+                ; role_I = rw (hsI'_eq, c.10) sy.role_I
+                ; role_R = rw c.12 sy.role_R
+                ; psk_flag_eq = rw (hsI'_eq, c.11, c.12) sy.psk_flag_eq
+                ; psk_eq = rw (hsI'_eq, c.9, c.12) sy.psk_eq
+                ; sI_pub_ok = rw (hsI'_eq, c.3, c.4) sy.sI_pub_ok
+                ; sR_pub_ok = rw c.12 sy.sR_pub_ok
+                ; eI_pub_ok = rw (hsI'_eq, c.5, c.6) sy.eI_pub_ok
+                ; eR_pub_ok = rw c.12 sy.eR_pub_ok
+                ; reI_eq = rw (hsI'_eq, c.8, c.12) sy.reI_eq
+                ; reR_eq = rw (hsI'_eq, c.6, c.12) sy.reR_eq
+                }
+        in
+        ( hsR'
+        , hr_read
+        , sy'
+        , rw (hsI'_eq, c.7) refl
+        , λ h. absurd (cc h)
+        , λ h. rw (hsI'_eq, c.4, c.12) h
+        , λ h. rw (hsI'_eq, c.7, c.12) h
+        )
+sync_token_I_to_R C H D hsI hsR hsI' TokSS eph tok_out tail sy hes hse hss hw =
+    go (dh_mix H D hsI hsI.s_priv hsI.rs) refl hw
+  where
+    go :
+        (r : Result HandshakeState NoiseError) →
+        dh_mix H D hsI hsI.s_priv hsI.rs ≡ r →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+          (ok (hsI', tok_out)) →
+        (hsR' : HandshakeState)
+        × (read_token C H D hsR TokSS (tok_out ++ tail) ≡ ok (hsR', tail))
+        × Synced D hsI' hsR'
+        × (hsI'.rs ≡ hsI.rs)
+        × (TokSS ≡ TokS → hsR'.rs ≡ hsI'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go (err e) hr h1 = absurd (cc h1)
+    go (ok hs1) hr h1 =
+        let hsI'_eq : hsI' ≡ hs1 = grind_qf in
+        let out_eq : tok_out ≡ [] = grind_qf in
+        let pss = hss refl in
+        let c = dh_mix_comm H D hsI hsR hsI.s_priv hsI.rs hsR.s_priv hsR.rs hs1
+                  sy.ss_eq (pss.0 ∙ sy.sR_pub_ok) (pss.1 ∙ sy.sI_pub_ok) hr
+        in
+        let hsR' : HandshakeState = c.0 in
+        let hr_read : read_token C H D hsR TokSS (tok_out ++ tail) ≡ ok (hsR', tail) =
+              unfold read_token in rw (out_eq, c.1) refl
+        in
+        let sy' : Synced D hsI' hsR' =
+              record
+                { ss_eq = rw hsI'_eq c.2
+                ; role_I = rw (hsI'_eq, c.10) sy.role_I
+                ; role_R = rw c.12 sy.role_R
+                ; psk_flag_eq = rw (hsI'_eq, c.11, c.12) sy.psk_flag_eq
+                ; psk_eq = rw (hsI'_eq, c.9, c.12) sy.psk_eq
+                ; sI_pub_ok = rw (hsI'_eq, c.3, c.4) sy.sI_pub_ok
+                ; sR_pub_ok = rw c.12 sy.sR_pub_ok
+                ; eI_pub_ok = rw (hsI'_eq, c.5, c.6) sy.eI_pub_ok
+                ; eR_pub_ok = rw c.12 sy.eR_pub_ok
+                ; reI_eq = rw (hsI'_eq, c.8, c.12) sy.reI_eq
+                ; reR_eq = rw (hsI'_eq, c.6, c.12) sy.reR_eq
+                }
+        in
+        ( hsR'
+        , hr_read
+        , sy'
+        , rw (hsI'_eq, c.7) refl
+        , λ h. absurd (cc h)
+        , λ h. rw (hsI'_eq, c.4, c.12) h
+        , λ h. rw (hsI'_eq, c.7, c.12) h
+        )
+sync_token_I_to_R C H D hsI hsR hsI' TokPSK eph tok_out tail sy hes hse hss hw =
+    go hsI.psk refl hw
+  where
+    go :
+        (opsk : Option Bytes) →
+        hsI.psk ≡ opsk →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim opsk
+            [ none ↦ err MissingKey
+            | some psk_bytes ↦
+                ok (record hsI { ss = mix_key_and_hash H hsI.ss psk_bytes }, []) ])
+          (ok (hsI', tok_out)) →
+        (hsR' : HandshakeState)
+        × (read_token C H D hsR TokPSK (tok_out ++ tail) ≡ ok (hsR', tail))
+        × Synced D hsI' hsR'
+        × (hsI'.rs ≡ hsI.rs)
+        × (TokPSK ≡ TokS → hsR'.rs ≡ hsI'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go none hp h1 = absurd (cc h1)
+    go (some psk_bytes) hp h1 =
+        let hsI'_eq : hsI' ≡ record hsI { ss = mix_key_and_hash H hsI.ss psk_bytes } = grind_qf in
+        let out_eq : tok_out ≡ [] = grind_qf in
+        let r_psk : hsR.psk ≡ some psk_bytes = sym sy.psk_eq ∙ hp in
+        let hsR' : HandshakeState = record hsR { ss = mix_key_and_hash H hsR.ss psk_bytes } in
+        let hr_read : read_token C H D hsR TokPSK (tok_out ++ tail) ≡ ok (hsR', tail) =
+              unfold read_token in rw (out_eq, r_psk) refl
+        in
+        let sy' : Synced D hsI' hsR' =
+              record
+                { ss_eq = rw (hsI'_eq, sy.ss_eq) refl
+                ; role_I = rw hsI'_eq sy.role_I
+                ; role_R = sy.role_R
+                ; psk_flag_eq = rw hsI'_eq sy.psk_flag_eq
+                ; psk_eq = rw hsI'_eq sy.psk_eq
+                ; sI_pub_ok = rw hsI'_eq sy.sI_pub_ok
+                ; sR_pub_ok = sy.sR_pub_ok
+                ; eI_pub_ok = rw hsI'_eq sy.eI_pub_ok
+                ; eR_pub_ok = sy.eR_pub_ok
+                ; reI_eq = rw hsI'_eq sy.reI_eq
+                ; reR_eq = rw hsI'_eq sy.reR_eq
+                }
+        in
+        ( hsR'
+        , hr_read
+        , sy'
+        , rw hsI'_eq refl
+        , λ h. absurd (cc h)
+        , λ h. rw hsI'_eq h
+        , λ h. rw hsI'_eq h
+        )
+
+-- Token-level sync: Responder writes token, Initiator reads token from (tok_out ++ tail)
+pub sync_token_R_to_I :
+    (C : Cipher) (H : Hash) (D : Dh) (hsI hsR hsR' : HandshakeState)
+    (t : Token) (eph : Option Bytes) (tok_out tail : Bytes) →
+    Synced D hsI hsR →
+    (t ≡ TokES → hsI.rs ≡ hsR.s_pub) →
+    (t ≡ TokSE → hsR.rs ≡ hsI.s_pub) →
+    (t ≡ TokSS → (hsI.rs ≡ hsR.s_pub) × (hsR.rs ≡ hsI.s_pub)) →
+    write_token C H D hsR t eph ≡ ok (hsR', tok_out) →
+    (hsI' : HandshakeState)
+    × (read_token C H D hsI t (tok_out ++ tail) ≡ ok (hsI', tail))
+    × Synced D hsI' hsR'
+    × (hsR'.rs ≡ hsR.rs)
+    × (t ≡ TokS → hsI'.rs ≡ hsR'.s_pub)
+    × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+    × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+unfolding write_token read_token
+sync_token_R_to_I C H D hsI hsR hsR' TokE none tok_out tail sy hes hse hss hw =
+    absurd (cc hw)
+sync_token_R_to_I C H D hsI hsR hsR' TokE (some ep) tok_out tail sy hes hse hss hw =
+    let ep_pub : Bytes = D.derive_public ep in
+    let ss1 : SymmetricState = mix_hash H hsR.ss ep_pub in
+    let ss2 : SymmetricState = cond hsR.is_psk (mix_key H ss1 ep_pub) ss1 in
+    let hsR'_eq : hsR' ≡ record hsR { ss = ss2; e_priv = some ep; e_pub = some ep_pub } =
+          grind_qf
+    in
+    let out_eq : tok_out ≡ ep_pub = grind_qf in
+    let len_ep : length ep_pub ≡ DHLEN = D.pub_len ep in
+    let len_app : length (ep_pub ++ tail) ≡ length ep_pub + length tail =
+          length-append ep_pub tail
+    in
+    let not_short : ltb (length (ep_pub ++ tail)) DHLEN ≡ false =
+          grind_qf (len_ep, len_app)
+    in
+    let tk : take DHLEN (ep_pub ++ tail) ≡ ep_pub = take_append_len DHLEN ep_pub tail len_ep in
+    let dr : drop DHLEN (ep_pub ++ tail) ≡ tail = drop_append_len DHLEN ep_pub tail len_ep in
+    let ss1I : SymmetricState = mix_hash H hsI.ss ep_pub in
+    let ss2I : SymmetricState = cond hsI.is_psk (mix_key H ss1I ep_pub) ss1I in
+    let hsI' : HandshakeState = record hsI { ss = ss2I; re = some ep_pub } in
+    let hr : read_token C H D hsI TokE (tok_out ++ tail) ≡ ok (hsI', tail) =
+          unfold read_token in rw (out_eq, not_short, tk, dr) refl
+    in
+    let sy' : Synced D hsI' hsR' =
+          record
+            { ss_eq = rw (hsR'_eq, sy.ss_eq, sy.psk_flag_eq) refl
+            ; role_I = sy.role_I
+            ; role_R = rw hsR'_eq sy.role_R
+            ; psk_flag_eq = rw hsR'_eq sy.psk_flag_eq
+            ; psk_eq = rw hsR'_eq sy.psk_eq
+            ; sI_pub_ok = sy.sI_pub_ok
+            ; sR_pub_ok = rw hsR'_eq sy.sR_pub_ok
+            ; eI_pub_ok = sy.eI_pub_ok
+            ; eR_pub_ok = rw hsR'_eq refl
+            ; reI_eq = rw hsR'_eq refl
+            ; reR_eq = rw hsR'_eq sy.reR_eq
+            }
+    in
+    ( hsI'
+    , hr
+    , sy'
+    , rw hsR'_eq refl
+    , λ h. absurd (cc h)
+    , λ h. rw hsR'_eq h
+    , λ h. rw hsR'_eq h
+    )
+sync_token_R_to_I C H D hsI hsR hsR' TokS eph tok_out tail sy hes hse hss hw =
+    go_sp hsR.s_pub refl hw
+  where
+    go_sp :
+        (osp : Option Bytes) →
+        hsR.s_pub ≡ osp →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim osp
+            [ none ↦ err MissingKey
+            | some sp ↦
+                elim (encrypt_and_hash C H hsR.ss sp)
+                  [ err p ↦ err p.1
+                  | ok p ↦ ok (record hsR { ss = p.0 }, p.1) ] ])
+          (ok (hsR', tok_out)) →
+        (hsI' : HandshakeState)
+        × (read_token C H D hsI TokS (tok_out ++ tail) ≡ ok (hsI', tail))
+        × Synced D hsI' hsR'
+        × (hsR'.rs ≡ hsR.rs)
+        × (TokS ≡ TokS → hsI'.rs ≡ hsR'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go_sp none hsp h1 = absurd (cc h1)
+    go_sp (some sp) hsp h1 =
+        go_eh (encrypt_and_hash C H hsR.ss sp) refl h1
+      where
+        go_eh :
+            (r : Result (SymmetricState × Bytes) (SymmetricState × NoiseError)) →
+            encrypt_and_hash C H hsR.ss sp ≡ r →
+            Path (Result (HandshakeState × Bytes) NoiseError)
+              (elim r
+                [ err p ↦ err p.1
+                | ok p ↦ ok (record hsR { ss = p.0 }, p.1) ])
+              (ok (hsR', tok_out)) →
+            (hsI' : HandshakeState)
+            × (read_token C H D hsI TokS (tok_out ++ tail) ≡ ok (hsI', tail))
+            × Synced D hsI' hsR'
+            × (hsR'.rs ≡ hsR.rs)
+            × (TokS ≡ TokS → hsI'.rs ≡ hsR'.s_pub)
+            × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+            × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+        go_eh (err p) hr h2 = absurd (cc h2)
+        go_eh (ok p) hr h2 =
+            let hsR'_eq : hsR' ≡ record hsR { ss = p.0 } = grind_qf in
+            let out_eq : tok_out ≡ p.1 = grind_qf in
+            let priv_info = opt_pub_some D hsR.s_priv sp (sym sy.sR_pub_ok ∙ hsp) in
+            let len_sp : length sp ≡ DHLEN = rw (← priv_info.2) (D.pub_len priv_info.0) in
+            let len_ct : length p.1 ≡ cond (has_key hsR.ss.cs) (length sp + TAGLEN) (length sp) =
+                  encrypt_and_hash_ct_len C H hsR.ss p.0 sp p.1 hr
+            in
+            let need : ℕ = cond (has_key hsI.ss.cs) (DHLEN + TAGLEN) DHLEN in
+            let len_ct_need : length p.1 ≡ need =
+                  rw (len_sp, ← sy.ss_eq) at len_ct
+            in
+            let len_app : length (p.1 ++ tail) ≡ length p.1 + length tail =
+                  length-append p.1 tail
+            in
+            let not_short : ltb (length (p.1 ++ tail)) need ≡ false =
+                  grind_qf (len_ct_need, len_app)
+            in
+            let tk : take need (p.1 ++ tail) ≡ p.1 = take_append_len need p.1 tail len_ct_need in
+            let dr : drop need (p.1 ++ tail) ≡ tail = drop_append_len need p.1 tail len_ct_need in
+            let hdec : decrypt_and_hash C H hsI.ss p.1 ≡ ok (p.0, sp) =
+                  rw sy.ss_eq (symmetric_state_round_trip C H hsR.ss p.0 sp p.1 hr)
+            in
+            let hsI' : HandshakeState = record hsI { ss = p.0; rs = some sp } in
+            let hr_read : read_token C H D hsI TokS (tok_out ++ tail) ≡ ok (hsI', tail) =
+                  unfold read_token in rw (out_eq, not_short, tk, dr, hdec) refl
+            in
+            let sy' : Synced D hsI' hsR' =
+                  record
+                    { ss_eq = rw hsR'_eq refl
+                    ; role_I = sy.role_I
+                    ; role_R = rw hsR'_eq sy.role_R
+                    ; psk_flag_eq = rw hsR'_eq sy.psk_flag_eq
+                    ; psk_eq = rw hsR'_eq sy.psk_eq
+                    ; sI_pub_ok = sy.sI_pub_ok
+                    ; sR_pub_ok = rw hsR'_eq sy.sR_pub_ok
+                    ; eI_pub_ok = sy.eI_pub_ok
+                    ; eR_pub_ok = rw hsR'_eq sy.eR_pub_ok
+                    ; reI_eq = rw hsR'_eq sy.reI_eq
+                    ; reR_eq = rw hsR'_eq sy.reR_eq
+                    }
+            in
+            ( hsI'
+            , hr_read
+            , sy'
+            , rw hsR'_eq refl
+            , λ _. rw (hsR'_eq, hsp) refl
+            , λ h. rw hsR'_eq h
+            , λ _. rw (hsR'_eq, hsp) refl
+            )
+sync_token_R_to_I C H D hsI hsR hsR' TokEE eph tok_out tail sy hes hse hss hw =
+    go (dh_mix H D hsR hsR.e_priv hsR.re) refl hw
+  where
+    go :
+        (r : Result HandshakeState NoiseError) →
+        dh_mix H D hsR hsR.e_priv hsR.re ≡ r →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+          (ok (hsR', tok_out)) →
+        (hsI' : HandshakeState)
+        × (read_token C H D hsI TokEE (tok_out ++ tail) ≡ ok (hsI', tail))
+        × Synced D hsI' hsR'
+        × (hsR'.rs ≡ hsR.rs)
+        × (TokEE ≡ TokS → hsI'.rs ≡ hsR'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go (err e) hr h1 = absurd (cc h1)
+    go (ok hs1) hr h1 =
+        let hsR'_eq : hsR' ≡ hs1 = grind_qf in
+        let out_eq : tok_out ≡ [] = grind_qf in
+        let c = dh_mix_comm_rev H D hsI hsR hsI.e_priv hsI.re hsR.e_priv hsR.re hs1
+                  sy.ss_eq (sy.reI_eq ∙ sy.eR_pub_ok) (sy.reR_eq ∙ sy.eI_pub_ok) hr
+        in
+        let hsI' : HandshakeState = c.0 in
+        let hr_read : read_token C H D hsI TokEE (tok_out ++ tail) ≡ ok (hsI', tail) =
+              unfold read_token in rw (out_eq, c.1) refl
+        in
+        let sy' : Synced D hsI' hsR' =
+              record
+                { ss_eq = rw hsR'_eq c.2
+                ; role_I = rw c.12 sy.role_I
+                ; role_R = rw (hsR'_eq, c.10) sy.role_R
+                ; psk_flag_eq = rw (hsR'_eq, c.11, c.12) sy.psk_flag_eq
+                ; psk_eq = rw (hsR'_eq, c.9, c.12) sy.psk_eq
+                ; sI_pub_ok = rw c.12 sy.sI_pub_ok
+                ; sR_pub_ok = rw (hsR'_eq, c.3, c.4) sy.sR_pub_ok
+                ; eI_pub_ok = rw c.12 sy.eI_pub_ok
+                ; eR_pub_ok = rw (hsR'_eq, c.5, c.6) sy.eR_pub_ok
+                ; reI_eq = rw (hsR'_eq, c.6, c.12) sy.reI_eq
+                ; reR_eq = rw (hsR'_eq, c.8, c.12) sy.reR_eq
+                }
+        in
+        ( hsI'
+        , hr_read
+        , sy'
+        , rw (hsR'_eq, c.7) refl
+        , λ h. absurd (cc h)
+        , λ h. rw (hsR'_eq, c.7, c.12) h
+        , λ h. rw (hsR'_eq, c.4, c.12) h
+        )
+sync_token_R_to_I C H D hsI hsR hsR' TokES eph tok_out tail sy hes hse hss hw =
+    let hw1 : Path (Result (HandshakeState × Bytes) NoiseError)
+                (elim (dh_mix H D hsR hsR.s_priv hsR.re) [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+                (ok (hsR', tok_out)) =
+          sym
+            (ap
+              (λ rl.
+                elim
+                  (elim rl as (λ _. Result HandshakeState NoiseError)
+                    [ Initiator ↦ dh_mix H D hsR hsR.e_priv hsR.rs
+                    | Responder ↦ dh_mix H D hsR hsR.s_priv hsR.re ])
+                  as (λ _. Result (HandshakeState × Bytes) NoiseError)
+                  [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+              sy.role_R)
+          ∙ hw
+    in
+    go (dh_mix H D hsR hsR.s_priv hsR.re) refl hw1
+  where
+    go :
+        (r : Result HandshakeState NoiseError) →
+        dh_mix H D hsR hsR.s_priv hsR.re ≡ r →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+          (ok (hsR', tok_out)) →
+        (hsI' : HandshakeState)
+        × (read_token C H D hsI TokES (tok_out ++ tail) ≡ ok (hsI', tail))
+        × Synced D hsI' hsR'
+        × (hsR'.rs ≡ hsR.rs)
+        × (TokES ≡ TokS → hsI'.rs ≡ hsR'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go (err e) hr h1 = absurd (cc h1)
+    go (ok hs1) hr h1 =
+        let hsR'_eq : hsR' ≡ hs1 = grind_qf in
+        let out_eq : tok_out ≡ [] = grind_qf in
+        let c = dh_mix_comm_rev H D hsI hsR hsI.e_priv hsI.rs hsR.s_priv hsR.re hs1
+                  sy.ss_eq (hes refl ∙ sy.sR_pub_ok) (sy.reR_eq ∙ sy.eI_pub_ok) hr
+        in
+        let hsI' : HandshakeState = c.0 in
+        let hr_read : read_token C H D hsI TokES (tok_out ++ tail) ≡ ok (hsI', tail) =
+              unfold read_token in simp (out_eq, sy.role_I, c.1)
+        in
+        let sy' : Synced D hsI' hsR' =
+              record
+                { ss_eq = rw hsR'_eq c.2
+                ; role_I = rw c.12 sy.role_I
+                ; role_R = rw (hsR'_eq, c.10) sy.role_R
+                ; psk_flag_eq = rw (hsR'_eq, c.11, c.12) sy.psk_flag_eq
+                ; psk_eq = rw (hsR'_eq, c.9, c.12) sy.psk_eq
+                ; sI_pub_ok = rw c.12 sy.sI_pub_ok
+                ; sR_pub_ok = rw (hsR'_eq, c.3, c.4) sy.sR_pub_ok
+                ; eI_pub_ok = rw c.12 sy.eI_pub_ok
+                ; eR_pub_ok = rw (hsR'_eq, c.5, c.6) sy.eR_pub_ok
+                ; reI_eq = rw (hsR'_eq, c.6, c.12) sy.reI_eq
+                ; reR_eq = rw (hsR'_eq, c.8, c.12) sy.reR_eq
+                }
+        in
+        ( hsI'
+        , hr_read
+        , sy'
+        , rw (hsR'_eq, c.7) refl
+        , λ h. absurd (cc h)
+        , λ h. rw (hsR'_eq, c.7, c.12) h
+        , λ h. rw (hsR'_eq, c.4, c.12) h
+        )
+sync_token_R_to_I C H D hsI hsR hsR' TokSE eph tok_out tail sy hes hse hss hw =
+    let hw1 : Path (Result (HandshakeState × Bytes) NoiseError)
+                (elim (dh_mix H D hsR hsR.e_priv hsR.rs) [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+                (ok (hsR', tok_out)) =
+          sym
+            (ap
+              (λ rl.
+                elim
+                  (elim rl as (λ _. Result HandshakeState NoiseError)
+                    [ Initiator ↦ dh_mix H D hsR hsR.s_priv hsR.re
+                    | Responder ↦ dh_mix H D hsR hsR.e_priv hsR.rs ])
+                  as (λ _. Result (HandshakeState × Bytes) NoiseError)
+                  [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+              sy.role_R)
+          ∙ hw
+    in
+    go (dh_mix H D hsR hsR.e_priv hsR.rs) refl hw1
+  where
+    go :
+        (r : Result HandshakeState NoiseError) →
+        dh_mix H D hsR hsR.e_priv hsR.rs ≡ r →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+          (ok (hsR', tok_out)) →
+        (hsI' : HandshakeState)
+        × (read_token C H D hsI TokSE (tok_out ++ tail) ≡ ok (hsI', tail))
+        × Synced D hsI' hsR'
+        × (hsR'.rs ≡ hsR.rs)
+        × (TokSE ≡ TokS → hsI'.rs ≡ hsR'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go (err e) hr h1 = absurd (cc h1)
+    go (ok hs1) hr h1 =
+        let hsR'_eq : hsR' ≡ hs1 = grind_qf in
+        let out_eq : tok_out ≡ [] = grind_qf in
+        let c = dh_mix_comm_rev H D hsI hsR hsI.s_priv hsI.re hsR.e_priv hsR.rs hs1
+                  sy.ss_eq (sy.reI_eq ∙ sy.eR_pub_ok) (hse refl ∙ sy.sI_pub_ok) hr
+        in
+        let hsI' : HandshakeState = c.0 in
+        let hr_read : read_token C H D hsI TokSE (tok_out ++ tail) ≡ ok (hsI', tail) =
+              unfold read_token in simp (out_eq, sy.role_I, c.1)
+        in
+        let sy' : Synced D hsI' hsR' =
+              record
+                { ss_eq = rw hsR'_eq c.2
+                ; role_I = rw c.12 sy.role_I
+                ; role_R = rw (hsR'_eq, c.10) sy.role_R
+                ; psk_flag_eq = rw (hsR'_eq, c.11, c.12) sy.psk_flag_eq
+                ; psk_eq = rw (hsR'_eq, c.9, c.12) sy.psk_eq
+                ; sI_pub_ok = rw c.12 sy.sI_pub_ok
+                ; sR_pub_ok = rw (hsR'_eq, c.3, c.4) sy.sR_pub_ok
+                ; eI_pub_ok = rw c.12 sy.eI_pub_ok
+                ; eR_pub_ok = rw (hsR'_eq, c.5, c.6) sy.eR_pub_ok
+                ; reI_eq = rw (hsR'_eq, c.6, c.12) sy.reI_eq
+                ; reR_eq = rw (hsR'_eq, c.8, c.12) sy.reR_eq
+                }
+        in
+        ( hsI'
+        , hr_read
+        , sy'
+        , rw (hsR'_eq, c.7) refl
+        , λ h. absurd (cc h)
+        , λ h. rw (hsR'_eq, c.7, c.12) h
+        , λ h. rw (hsR'_eq, c.4, c.12) h
+        )
+sync_token_R_to_I C H D hsI hsR hsR' TokSS eph tok_out tail sy hes hse hss hw =
+    go (dh_mix H D hsR hsR.s_priv hsR.rs) refl hw
+  where
+    go :
+        (r : Result HandshakeState NoiseError) →
+        dh_mix H D hsR hsR.s_priv hsR.rs ≡ r →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r [ err e ↦ err e | ok hs1 ↦ ok (hs1, []) ])
+          (ok (hsR', tok_out)) →
+        (hsI' : HandshakeState)
+        × (read_token C H D hsI TokSS (tok_out ++ tail) ≡ ok (hsI', tail))
+        × Synced D hsI' hsR'
+        × (hsR'.rs ≡ hsR.rs)
+        × (TokSS ≡ TokS → hsI'.rs ≡ hsR'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go (err e) hr h1 = absurd (cc h1)
+    go (ok hs1) hr h1 =
+        let hsR'_eq : hsR' ≡ hs1 = grind_qf in
+        let out_eq : tok_out ≡ [] = grind_qf in
+        let pss = hss refl in
+        let c = dh_mix_comm_rev H D hsI hsR hsI.s_priv hsI.rs hsR.s_priv hsR.rs hs1
+                  sy.ss_eq (pss.0 ∙ sy.sR_pub_ok) (pss.1 ∙ sy.sI_pub_ok) hr
+        in
+        let hsI' : HandshakeState = c.0 in
+        let hr_read : read_token C H D hsI TokSS (tok_out ++ tail) ≡ ok (hsI', tail) =
+              unfold read_token in rw (out_eq, c.1) refl
+        in
+        let sy' : Synced D hsI' hsR' =
+              record
+                { ss_eq = rw hsR'_eq c.2
+                ; role_I = rw c.12 sy.role_I
+                ; role_R = rw (hsR'_eq, c.10) sy.role_R
+                ; psk_flag_eq = rw (hsR'_eq, c.11, c.12) sy.psk_flag_eq
+                ; psk_eq = rw (hsR'_eq, c.9, c.12) sy.psk_eq
+                ; sI_pub_ok = rw c.12 sy.sI_pub_ok
+                ; sR_pub_ok = rw (hsR'_eq, c.3, c.4) sy.sR_pub_ok
+                ; eI_pub_ok = rw c.12 sy.eI_pub_ok
+                ; eR_pub_ok = rw (hsR'_eq, c.5, c.6) sy.eR_pub_ok
+                ; reI_eq = rw (hsR'_eq, c.6, c.12) sy.reI_eq
+                ; reR_eq = rw (hsR'_eq, c.8, c.12) sy.reR_eq
+                }
+        in
+        ( hsI'
+        , hr_read
+        , sy'
+        , rw (hsR'_eq, c.7) refl
+        , λ h. absurd (cc h)
+        , λ h. rw (hsR'_eq, c.7, c.12) h
+        , λ h. rw (hsR'_eq, c.4, c.12) h
+        )
+sync_token_R_to_I C H D hsI hsR hsR' TokPSK eph tok_out tail sy hes hse hss hw =
+    go hsR.psk refl hw
+  where
+    go :
+        (opsk : Option Bytes) →
+        hsR.psk ≡ opsk →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim opsk
+            [ none ↦ err MissingKey
+            | some psk_bytes ↦
+                ok (record hsR { ss = mix_key_and_hash H hsR.ss psk_bytes }, []) ])
+          (ok (hsR', tok_out)) →
+        (hsI' : HandshakeState)
+        × (read_token C H D hsI TokPSK (tok_out ++ tail) ≡ ok (hsI', tail))
+        × Synced D hsI' hsR'
+        × (hsR'.rs ≡ hsR.rs)
+        × (TokPSK ≡ TokS → hsI'.rs ≡ hsR'.s_pub)
+        × (hsR.rs ≡ hsI.s_pub → hsR'.rs ≡ hsI'.s_pub)
+        × (hsI.rs ≡ hsR.s_pub → hsI'.rs ≡ hsR'.s_pub)
+    go none hp h1 = absurd (cc h1)
+    go (some psk_bytes) hp h1 =
+        let hsR'_eq : hsR' ≡ record hsR { ss = mix_key_and_hash H hsR.ss psk_bytes } = grind_qf in
+        let out_eq : tok_out ≡ [] = grind_qf in
+        let i_psk : hsI.psk ≡ some psk_bytes = sy.psk_eq ∙ hp in
+        let hsI' : HandshakeState = record hsI { ss = mix_key_and_hash H hsI.ss psk_bytes } in
+        let hr_read : read_token C H D hsI TokPSK (tok_out ++ tail) ≡ ok (hsI', tail) =
+              unfold read_token in rw (out_eq, i_psk) refl
+        in
+        let sy' : Synced D hsI' hsR' =
+              record
+                { ss_eq = rw (hsR'_eq, sy.ss_eq) refl
+                ; role_I = sy.role_I
+                ; role_R = rw hsR'_eq sy.role_R
+                ; psk_flag_eq = rw hsR'_eq sy.psk_flag_eq
+                ; psk_eq = rw hsR'_eq sy.psk_eq
+                ; sI_pub_ok = sy.sI_pub_ok
+                ; sR_pub_ok = rw hsR'_eq sy.sR_pub_ok
+                ; eI_pub_ok = sy.eI_pub_ok
+                ; eR_pub_ok = rw hsR'_eq sy.eR_pub_ok
+                ; reI_eq = rw hsR'_eq sy.reI_eq
+                ; reR_eq = rw hsR'_eq sy.reR_eq
+                }
+        in
+        ( hsI'
+        , hr_read
+        , sy'
+        , rw hsR'_eq refl
+        , λ h. absurd (cc h)
+        , λ h. rw hsR'_eq h
+        , λ h. rw hsR'_eq h
+        )
+
+-- ============================================================================
+-- Token-List & Full-Message Synchronization (I -> R and R -> I)
+-- ============================================================================
+
+abbrev pub valid_tokens_I2R : Bool → Bool → List Token → Bool
+valid_tokens_I2R rsI rsR [] = true
+valid_tokens_I2R rsI rsR (TokE ∷ rest) = valid_tokens_I2R rsI rsR rest
+valid_tokens_I2R rsI rsR (TokS ∷ rest) = valid_tokens_I2R rsI true rest
+valid_tokens_I2R rsI rsR (TokEE ∷ rest) = valid_tokens_I2R rsI rsR rest
+valid_tokens_I2R rsI rsR (TokES ∷ rest) = cond rsI (valid_tokens_I2R rsI rsR rest) false
+valid_tokens_I2R rsI rsR (TokSE ∷ rest) = cond rsR (valid_tokens_I2R rsI rsR rest) false
+valid_tokens_I2R rsI rsR (TokSS ∷ rest) =
+    cond rsI (cond rsR (valid_tokens_I2R rsI rsR rest) false) false
+valid_tokens_I2R rsI rsR (TokPSK ∷ rest) = valid_tokens_I2R rsI rsR rest
+
+abbrev pub valid_tokens_R2I : Bool → Bool → List Token → Bool
+valid_tokens_R2I rsI rsR [] = true
+valid_tokens_R2I rsI rsR (TokE ∷ rest) = valid_tokens_R2I rsI rsR rest
+valid_tokens_R2I rsI rsR (TokS ∷ rest) = valid_tokens_R2I true rsR rest
+valid_tokens_R2I rsI rsR (TokEE ∷ rest) = valid_tokens_R2I rsI rsR rest
+valid_tokens_R2I rsI rsR (TokES ∷ rest) = cond rsI (valid_tokens_R2I rsI rsR rest) false
+valid_tokens_R2I rsI rsR (TokSE ∷ rest) = cond rsR (valid_tokens_R2I rsI rsR rest) false
+valid_tokens_R2I rsI rsR (TokSS ∷ rest) =
+    cond rsI (cond rsR (valid_tokens_R2I rsI rsR rest) false) false
+valid_tokens_R2I rsI rsR (TokPSK ∷ rest) = valid_tokens_R2I rsI rsR rest
+
+abbrev pub has_tok_s : List Token → Bool
+has_tok_s [] = false
+has_tok_s (TokS ∷ _) = true
+has_tok_s (_ ∷ rest) = has_tok_s rest
+
+abbrev pub StaticKnown : Bool → Option Bytes → Option Bytes → Type 0
+StaticKnown false _ _ = Unit
+StaticKnown true a b = a ≡ b
+
+pub sync_tokens_I_to_R :
+    (C : Cipher) (H : Hash) (D : Dh)
+    (ts : List Token) (rsI rsR : Bool)
+    (hsI hsR hsI' : HandshakeState) (eph : Option Bytes) (out tail : Bytes) →
+    Synced D hsI hsR →
+    StaticKnown rsI hsI.rs hsR.s_pub →
+    StaticKnown rsR hsR.rs hsI.s_pub →
+    valid_tokens_I2R rsI rsR ts ≡ true →
+    write_tokens C H D hsI ts eph ≡ ok (hsI', out) →
+    (hsR' : HandshakeState)
+    × (read_tokens C H D hsR ts (out ++ tail) ≡ ok (hsR', tail))
+    × Synced D hsI' hsR'
+    × StaticKnown rsI hsI'.rs hsR'.s_pub
+    × StaticKnown (cond (has_tok_s ts) true rsR) hsR'.rs hsI'.s_pub
+unfolding write_tokens read_tokens
+sync_tokens_I_to_R C H D [] rsI rsR hsI hsR hsI' eph out tail sy kI kR hv hw =
+    let hsI'_eq : hsI' ≡ hsI = grind_qf in
+    let out_eq : out ≡ [] = grind_qf in
+    ( hsR
+    , rw out_eq refl
+    , rw hsI'_eq sy
+    , rw hsI'_eq kI
+    , rw hsI'_eq kR
+    )
+sync_tokens_I_to_R C H D (t ∷ ts) rsI rsR hsI hsR hsI' eph out tail sy kI kR hv hw =
+    go_t (sync_tokens_I_to_R C H D ts) (write_token C H D hsI t eph) refl hw
+  where
+    go_t :
+        ((rsI' rsR' : Bool) (hsI1 hsR1 hsI2 : HandshakeState) (eph' : Option Bytes)
+         (out' tail' : Bytes) →
+         Synced D hsI1 hsR1 →
+         StaticKnown rsI' hsI1.rs hsR1.s_pub →
+         StaticKnown rsR' hsR1.rs hsI1.s_pub →
+         valid_tokens_I2R rsI' rsR' ts ≡ true →
+         write_tokens C H D hsI1 ts eph' ≡ ok (hsI2, out') →
+         (hsR2 : HandshakeState)
+         × (read_tokens C H D hsR1 ts (out' ++ tail') ≡ ok (hsR2, tail'))
+         × Synced D hsI2 hsR2
+         × StaticKnown rsI' hsI2.rs hsR2.s_pub
+         × StaticKnown (cond (has_tok_s ts) true rsR') hsR2.rs hsI2.s_pub) →
+        (r1 : Result (HandshakeState × Bytes) NoiseError) →
+        write_token C H D hsI t eph ≡ r1 →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r1
+            [ err e ↦ err e
+            | ok p1 ↦
+                elim (write_tokens C H D p1.0 ts eph)
+                  [ err e ↦ err e
+                  | ok p2 ↦ ok (p2.0, p1.1 ++ p2.1) ] ])
+          (ok (hsI', out)) →
+        (hsR' : HandshakeState)
+        × (elim (read_token C H D hsR t (out ++ tail))
+            [ err e ↦ err e
+            | ok p1 ↦ read_tokens C H D p1.0 ts p1.1 ]
+           ≡ ok (hsR', tail))
+        × Synced D hsI' hsR'
+        × StaticKnown rsI hsI'.rs hsR'.s_pub
+        × StaticKnown (cond (has_tok_s (t ∷ ts)) true rsR) hsR'.rs hsI'.s_pub
+    go_t ih (err e) hr1 h1 = absurd (cc h1)
+    go_t ih (ok p1) hr1 h1 = go_ts (write_tokens C H D p1.0 ts eph) refl h1
+      where
+        go_ts :
+            (r2 : Result (HandshakeState × Bytes) NoiseError) →
+            write_tokens C H D p1.0 ts eph ≡ r2 →
+            Path (Result (HandshakeState × Bytes) NoiseError)
+              (elim r2
+                [ err e ↦ err e
+                | ok p2 ↦ ok (p2.0, p1.1 ++ p2.1) ])
+              (ok (hsI', out)) →
+            (hsR' : HandshakeState)
+            × (elim (read_token C H D hsR t (out ++ tail))
+                [ err e ↦ err e
+                | ok p1' ↦ read_tokens C H D p1'.0 ts p1'.1 ]
+               ≡ ok (hsR', tail))
+            × Synced D hsI' hsR'
+            × StaticKnown rsI hsI'.rs hsR'.s_pub
+            × StaticKnown (cond (has_tok_s (t ∷ ts)) true rsR) hsR'.rs hsI'.s_pub
+        go_ts (err e) hr2 h2 = absurd (cc h2)
+        go_ts (ok p2) hr2 h2 =
+            let hsI'_eq : hsI' ≡ p2.0 = grind_qf in
+            let out_eq : out ≡ p1.1 ++ p2.1 = grind_qf in
+            let hes : t ≡ TokES → hsI.rs ≡ hsR.s_pub =
+                  λ ht.
+                    let hv1 : cond rsI (valid_tokens_I2R rsI rsR ts) false ≡ true =
+                          rw ht at hv
+                    in
+                    let hrsI : rsI ≡ true = grind_qf hv1 in
+                    rw hrsI at kI
+            in
+            let hse : t ≡ TokSE → hsR.rs ≡ hsI.s_pub =
+                  λ ht.
+                    let hv1 : cond rsR (valid_tokens_I2R rsI rsR ts) false ≡ true =
+                          rw ht at hv
+                    in
+                    let hrsR : rsR ≡ true = grind_qf hv1 in
+                    rw hrsR at kR
+            in
+            let hss : t ≡ TokSS → (hsI.rs ≡ hsR.s_pub) × (hsR.rs ≡ hsI.s_pub) =
+                  λ ht.
+                    let hv1 : cond rsI (cond rsR (valid_tokens_I2R rsI rsR ts) false) false ≡ true =
+                          rw ht at hv
+                    in
+                    let hrsI : rsI ≡ true = grind_qf hv1 in
+                    let hrsR : rsR ≡ true = grind_qf hv1 in
+                    (rw hrsI at kI, rw hrsR at kR)
+            in
+            let step1 =
+                  sync_token_I_to_R C H D hsI hsR p1.0 t eph p1.1 (p2.1 ++ tail)
+                    sy hes hse hss hr1
+            in
+            let hsR1 : HandshakeState = step1.0 in
+            let rsR1 : Bool = elim t [ TokS ↦ true | _ ↦ rsR ] in
+            let hv_rest : valid_tokens_I2R rsI rsR1 ts ≡ true =
+                  elim t as
+                    (λ tk. valid_tokens_I2R rsI rsR (tk ∷ ts) ≡ true →
+                           valid_tokens_I2R rsI (elim tk [ TokS ↦ true | _ ↦ rsR ]) ts ≡ true)
+                    [ TokE ↦ λ h. h
+                    | TokS ↦ λ h. h
+                    | TokEE ↦ λ h. h
+                    | TokES ↦ λ h. grind_qf
+                    | TokSE ↦ λ h. grind_qf
+                    | TokSS ↦ λ h. grind_qf
+                    | TokPSK ↦ λ h. h ] hv
+            in
+            let kI1 : StaticKnown rsI p1.0.rs hsR1.s_pub =
+                  elim rsI as
+                    (λ b. StaticKnown b hsI.rs hsR.s_pub → StaticKnown b p1.0.rs hsR1.s_pub)
+                    [ false ↦ λ _. tt
+                    | true ↦ λ h. step1.6 h ] kI
+            in
+            let kR1 : StaticKnown rsR1 hsR1.rs p1.0.s_pub =
+                  elim t as
+                    (λ tk. (tk ≡ TokS → hsR1.rs ≡ p1.0.s_pub) →
+                           StaticKnown (elim tk [ TokS ↦ true | _ ↦ rsR ]) hsR1.rs p1.0.s_pub)
+                    [ TokE ↦ λ _.
+                        elim rsR as
+                          (λ b. StaticKnown b hsR.rs hsI.s_pub → StaticKnown b hsR1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.5 h ] kR
+                    | TokS ↦ λ h. h refl
+                    | TokEE ↦ λ _.
+                        elim rsR as
+                          (λ b. StaticKnown b hsR.rs hsI.s_pub → StaticKnown b hsR1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.5 h ] kR
+                    | TokES ↦ λ _.
+                        elim rsR as
+                          (λ b. StaticKnown b hsR.rs hsI.s_pub → StaticKnown b hsR1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.5 h ] kR
+                    | TokSE ↦ λ _.
+                        elim rsR as
+                          (λ b. StaticKnown b hsR.rs hsI.s_pub → StaticKnown b hsR1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.5 h ] kR
+                    | TokSS ↦ λ _.
+                        elim rsR as
+                          (λ b. StaticKnown b hsR.rs hsI.s_pub → StaticKnown b hsR1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.5 h ] kR
+                    | TokPSK ↦ λ _.
+                        elim rsR as
+                          (λ b. StaticKnown b hsR.rs hsI.s_pub → StaticKnown b hsR1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.5 h ] kR ] step1.4
+            in
+            let step2 =
+                  ih rsI rsR1 p1.0 hsR1 p2.0 eph p2.1 tail
+                    step1.2 kI1 kR1 hv_rest hr2
+            in
+            let assoc : (p1.1 ++ p2.1) ++ tail ≡ p1.1 ++ (p2.1 ++ tail) =
+                  append_assoc p1.1 p2.1 tail
+            in
+            let hread :
+                  elim (read_token C H D hsR t (out ++ tail))
+                    [ err e ↦ err e
+                    | ok p1' ↦ read_tokens C H D p1'.0 ts p1'.1 ]
+                  ≡ ok (step2.0, tail) =
+                  rw (out_eq, assoc, step1.1) step2.1
+            in
+            let b_eq : cond (has_tok_s ts) true rsR1 ≡ cond (has_tok_s (t ∷ ts)) true rsR =
+                  elim t as
+                    (λ tk. cond (has_tok_s ts) true (elim tk [ TokS ↦ true | _ ↦ rsR ])
+                           ≡ cond (has_tok_s (tk ∷ ts)) true rsR)
+                    [ TokE ↦ refl
+                    | TokS ↦ elim (has_tok_s ts) as (λ b. cond b true true ≡ true) [ false ↦ refl | true ↦ refl ]
+                    | TokEE ↦ refl
+                    | TokES ↦ refl
+                    | TokSE ↦ refl
+                    | TokSS ↦ refl
+                    | TokPSK ↦ refl ]
+            in
+            ( step2.0
+            , hread
+            , rw hsI'_eq step2.2
+            , rw hsI'_eq step2.3
+            , rw (hsI'_eq, ← b_eq) step2.4
+            )
+
+pub sync_tokens_R_to_I :
+    (C : Cipher) (H : Hash) (D : Dh)
+    (ts : List Token) (rsI rsR : Bool)
+    (hsI hsR hsR' : HandshakeState) (eph : Option Bytes) (out tail : Bytes) →
+    Synced D hsI hsR →
+    StaticKnown rsI hsI.rs hsR.s_pub →
+    StaticKnown rsR hsR.rs hsI.s_pub →
+    valid_tokens_R2I rsI rsR ts ≡ true →
+    write_tokens C H D hsR ts eph ≡ ok (hsR', out) →
+    (hsI' : HandshakeState)
+    × (read_tokens C H D hsI ts (out ++ tail) ≡ ok (hsI', tail))
+    × Synced D hsI' hsR'
+    × StaticKnown (cond (has_tok_s ts) true rsI) hsI'.rs hsR'.s_pub
+    × StaticKnown rsR hsR'.rs hsI'.s_pub
+unfolding write_tokens read_tokens
+sync_tokens_R_to_I C H D [] rsI rsR hsI hsR hsR' eph out tail sy kI kR hv hw =
+    let hsR'_eq : hsR' ≡ hsR = grind_qf in
+    let out_eq : out ≡ [] = grind_qf in
+    ( hsI
+    , rw out_eq refl
+    , rw hsR'_eq sy
+    , rw hsR'_eq kI
+    , rw hsR'_eq kR
+    )
+sync_tokens_R_to_I C H D (t ∷ ts) rsI rsR hsI hsR hsR' eph out tail sy kI kR hv hw =
+    go_t (sync_tokens_R_to_I C H D ts) (write_token C H D hsR t eph) refl hw
+  where
+    go_t :
+        ((rsI' rsR' : Bool) (hsI1 hsR1 hsR2 : HandshakeState) (eph' : Option Bytes)
+         (out' tail' : Bytes) →
+         Synced D hsI1 hsR1 →
+         StaticKnown rsI' hsI1.rs hsR1.s_pub →
+         StaticKnown rsR' hsR1.rs hsI1.s_pub →
+         valid_tokens_R2I rsI' rsR' ts ≡ true →
+         write_tokens C H D hsR1 ts eph' ≡ ok (hsR2, out') →
+         (hsI2 : HandshakeState)
+         × (read_tokens C H D hsI1 ts (out' ++ tail') ≡ ok (hsI2, tail'))
+         × Synced D hsI2 hsR2
+         × StaticKnown (cond (has_tok_s ts) true rsI') hsI2.rs hsR2.s_pub
+         × StaticKnown rsR' hsR2.rs hsI2.s_pub) →
+        (r1 : Result (HandshakeState × Bytes) NoiseError) →
+        write_token C H D hsR t eph ≡ r1 →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r1
+            [ err e ↦ err e
+            | ok p1 ↦
+                elim (write_tokens C H D p1.0 ts eph)
+                  [ err e ↦ err e
+                  | ok p2 ↦ ok (p2.0, p1.1 ++ p2.1) ] ])
+          (ok (hsR', out)) →
+        (hsI' : HandshakeState)
+        × (elim (read_token C H D hsI t (out ++ tail))
+            [ err e ↦ err e
+            | ok p1 ↦ read_tokens C H D p1.0 ts p1.1 ]
+           ≡ ok (hsI', tail))
+        × Synced D hsI' hsR'
+        × StaticKnown (cond (has_tok_s (t ∷ ts)) true rsI) hsI'.rs hsR'.s_pub
+        × StaticKnown rsR hsR'.rs hsI'.s_pub
+    go_t ih (err e) hr1 h1 = absurd (cc h1)
+    go_t ih (ok p1) hr1 h1 = go_ts (write_tokens C H D p1.0 ts eph) refl h1
+      where
+        go_ts :
+            (r2 : Result (HandshakeState × Bytes) NoiseError) →
+            write_tokens C H D p1.0 ts eph ≡ r2 →
+            Path (Result (HandshakeState × Bytes) NoiseError)
+              (elim r2
+                [ err e ↦ err e
+                | ok p2 ↦ ok (p2.0, p1.1 ++ p2.1) ])
+              (ok (hsR', out)) →
+            (hsI' : HandshakeState)
+            × (elim (read_token C H D hsI t (out ++ tail))
+                [ err e ↦ err e
+                | ok p1' ↦ read_tokens C H D p1'.0 ts p1'.1 ]
+               ≡ ok (hsI', tail))
+            × Synced D hsI' hsR'
+            × StaticKnown (cond (has_tok_s (t ∷ ts)) true rsI) hsI'.rs hsR'.s_pub
+            × StaticKnown rsR hsR'.rs hsI'.s_pub
+        go_ts (err e) hr2 h2 = absurd (cc h2)
+        go_ts (ok p2) hr2 h2 =
+            let hsR'_eq : hsR' ≡ p2.0 = grind_qf in
+            let out_eq : out ≡ p1.1 ++ p2.1 = grind_qf in
+            let hes : t ≡ TokES → hsI.rs ≡ hsR.s_pub =
+                  λ ht.
+                    let hv1 : cond rsI (valid_tokens_R2I rsI rsR ts) false ≡ true =
+                          rw ht at hv
+                    in
+                    let hrsI : rsI ≡ true = grind_qf hv1 in
+                    rw hrsI at kI
+            in
+            let hse : t ≡ TokSE → hsR.rs ≡ hsI.s_pub =
+                  λ ht.
+                    let hv1 : cond rsR (valid_tokens_R2I rsI rsR ts) false ≡ true =
+                          rw ht at hv
+                    in
+                    let hrsR : rsR ≡ true = grind_qf hv1 in
+                    rw hrsR at kR
+            in
+            let hss : t ≡ TokSS → (hsI.rs ≡ hsR.s_pub) × (hsR.rs ≡ hsI.s_pub) =
+                  λ ht.
+                    let hv1 : cond rsI (cond rsR (valid_tokens_R2I rsI rsR ts) false) false ≡ true =
+                          rw ht at hv
+                    in
+                    let hrsI : rsI ≡ true = grind_qf hv1 in
+                    let hrsR : rsR ≡ true = grind_qf hv1 in
+                    (rw hrsI at kI, rw hrsR at kR)
+            in
+            let step1 =
+                  sync_token_R_to_I C H D hsI hsR p1.0 t eph p1.1 (p2.1 ++ tail)
+                    sy hes hse hss hr1
+            in
+            let hsI1 : HandshakeState = step1.0 in
+            let rsI1 : Bool = elim t [ TokS ↦ true | _ ↦ rsI ] in
+            let hv_rest : valid_tokens_R2I rsI1 rsR ts ≡ true =
+                  elim t as
+                    (λ tk. valid_tokens_R2I rsI rsR (tk ∷ ts) ≡ true →
+                           valid_tokens_R2I (elim tk [ TokS ↦ true | _ ↦ rsI ]) rsR ts ≡ true)
+                    [ TokE ↦ λ h. h
+                    | TokS ↦ λ h. h
+                    | TokEE ↦ λ h. h
+                    | TokES ↦ λ h. grind_qf
+                    | TokSE ↦ λ h. grind_qf
+                    | TokSS ↦ λ h. grind_qf
+                    | TokPSK ↦ λ h. h ] hv
+            in
+            let kR1 : StaticKnown rsR p1.0.rs hsI1.s_pub =
+                  elim rsR as
+                    (λ b. StaticKnown b hsR.rs hsI.s_pub → StaticKnown b p1.0.rs hsI1.s_pub)
+                    [ false ↦ λ _. tt
+                    | true ↦ λ h. step1.5 h ] kR
+            in
+            let kI1 : StaticKnown rsI1 hsI1.rs p1.0.s_pub =
+                  elim t as
+                    (λ tk. (tk ≡ TokS → hsI1.rs ≡ p1.0.s_pub) →
+                           StaticKnown (elim tk [ TokS ↦ true | _ ↦ rsI ]) hsI1.rs p1.0.s_pub)
+                    [ TokE ↦ λ _.
+                        elim rsI as
+                          (λ b. StaticKnown b hsI.rs hsR.s_pub → StaticKnown b hsI1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.6 h ] kI
+                    | TokS ↦ λ h. h refl
+                    | TokEE ↦ λ _.
+                        elim rsI as
+                          (λ b. StaticKnown b hsI.rs hsR.s_pub → StaticKnown b hsI1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.6 h ] kI
+                    | TokES ↦ λ _.
+                        elim rsI as
+                          (λ b. StaticKnown b hsI.rs hsR.s_pub → StaticKnown b hsI1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.6 h ] kI
+                    | TokSE ↦ λ _.
+                        elim rsI as
+                          (λ b. StaticKnown b hsI.rs hsR.s_pub → StaticKnown b hsI1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.6 h ] kI
+                    | TokSS ↦ λ _.
+                        elim rsI as
+                          (λ b. StaticKnown b hsI.rs hsR.s_pub → StaticKnown b hsI1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.6 h ] kI
+                    | TokPSK ↦ λ _.
+                        elim rsI as
+                          (λ b. StaticKnown b hsI.rs hsR.s_pub → StaticKnown b hsI1.rs p1.0.s_pub)
+                          [ false ↦ λ _. tt | true ↦ λ h. step1.6 h ] kI ] step1.4
+            in
+            let step2 =
+                  ih rsI1 rsR hsI1 p1.0 p2.0 eph p2.1 tail
+                    step1.2 kI1 kR1 hv_rest hr2
+            in
+            let assoc : (p1.1 ++ p2.1) ++ tail ≡ p1.1 ++ (p2.1 ++ tail) =
+                  append_assoc p1.1 p2.1 tail
+            in
+            let hread :
+                  elim (read_token C H D hsI t (out ++ tail))
+                    [ err e ↦ err e
+                    | ok p1' ↦ read_tokens C H D p1'.0 ts p1'.1 ]
+                  ≡ ok (step2.0, tail) =
+                  rw (out_eq, assoc, step1.1) step2.1
+            in
+            let b_eq : cond (has_tok_s ts) true rsI1 ≡ cond (has_tok_s (t ∷ ts)) true rsI =
+                  elim t as
+                    (λ tk. cond (has_tok_s ts) true (elim tk [ TokS ↦ true | _ ↦ rsI ])
+                           ≡ cond (has_tok_s (tk ∷ ts)) true rsI)
+                    [ TokE ↦ refl
+                    | TokS ↦ elim (has_tok_s ts) as (λ b. cond b true true ≡ true) [ false ↦ refl | true ↦ refl ]
+                    | TokEE ↦ refl
+                    | TokES ↦ refl
+                    | TokSE ↦ refl
+                    | TokSS ↦ refl
+                    | TokPSK ↦ refl ]
+            in
+            ( step2.0
+            , hread
+            , rw hsR'_eq step2.2
+            , rw (hsR'_eq, ← b_eq) step2.3
+            , rw hsR'_eq step2.4
+            )
+
+-- ============================================================================
+-- Helper Lemmas: Token processing never modifies `finished`
+-- ============================================================================
+
+dh_mix_fin :
+    (H' : Hash) (D' : Dh) (hs : HandshakeState) (a b : Option Bytes)
+    (hs1 : HandshakeState) (o : Bytes) →
+    Path (Result (HandshakeState × Bytes) NoiseError)
+      (elim (dh_mix H' D' hs a b) [ err e ↦ err e | ok h1 ↦ ok (h1, []) ])
+      (ok (hs1, o)) →
+    hs1.finished ≡ hs.finished
+unfolding dh_mix
+dh_mix_fin H' D' hs none b hs1 o h = absurd (cc h)
+dh_mix_fin H' D' hs (some a) none hs1 o h = absurd (cc h)
+dh_mix_fin H' D' hs (some a) (some b) hs1 o h =
+    go_d (D'.dh a b) h
+  where
+    go_d :
+        (r : Option Bytes) →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim
+            (elim r as (λ _. Result HandshakeState NoiseError)
+              [ none ↦ err InvalidDhOutput
+              | some sh ↦ ok (record hs { ss = mix_key H' hs.ss sh }) ])
+            [ err e ↦ err e | ok h1 ↦ ok (h1, []) ])
+          (ok (hs1, o)) →
+        hs1.finished ≡ hs.finished
+    go_d none h1 = absurd (cc h1)
+    go_d (some sh) h1 = grind_qf
+
+write_token_preserves_finished :
+    (C' : Cipher) (H' : Hash) (D' : Dh) (hs hs1 : HandshakeState)
+    (tk : Token) (ep : Option Bytes) (o : Bytes) →
+    write_token C' H' D' hs tk ep ≡ ok (hs1, o) →
+    hs1.finished ≡ hs.finished
+unfolding write_token
+write_token_preserves_finished C' H' D' hs hs1 TokE none o h = absurd (cc h)
+write_token_preserves_finished C' H' D' hs hs1 TokE (some e) o h = grind_qf
+write_token_preserves_finished C' H' D' hs hs1 TokS ep o h =
+    go_s hs.s_pub h
+  where
+    go_s :
+        (os : Option Bytes) →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim os
+            [ none ↦ err MissingKey
+            | some sp ↦
+                elim (encrypt_and_hash C' H' hs.ss sp)
+                  [ err p ↦ err p.1 | ok p ↦ ok (record hs { ss = p.0 }, p.1) ] ])
+          (ok (hs1, o)) →
+        hs1.finished ≡ hs.finished
+    go_s none h1 = absurd (cc h1)
+    go_s (some sp) h1 = go_e (encrypt_and_hash C' H' hs.ss sp) h1
+      where
+        go_e :
+            (r : Result (SymmetricState × Bytes) (SymmetricState × NoiseError)) →
+            Path (Result (HandshakeState × Bytes) NoiseError)
+              (elim r [ err p ↦ err p.1 | ok p ↦ ok (record hs { ss = p.0 }, p.1) ])
+              (ok (hs1, o)) →
+            hs1.finished ≡ hs.finished
+        go_e (err p) h2 = absurd (cc h2)
+        go_e (ok p) h2 = grind_qf
+write_token_preserves_finished C' H' D' hs hs1 TokEE ep o h =
+    dh_mix_fin H' D' hs hs.e_priv hs.re hs1 o h
+write_token_preserves_finished C' H' D' hs hs1 TokES ep o h =
+    elim hs.role as
+      (λ rl.
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim
+            (elim rl as (λ _. Result HandshakeState NoiseError)
+              [ Initiator ↦ dh_mix H' D' hs hs.e_priv hs.rs
+              | Responder ↦ dh_mix H' D' hs hs.s_priv hs.re ])
+            [ err e ↦ err e | ok h1 ↦ ok (h1, []) ])
+          (ok (hs1, o)) →
+        hs1.finished ≡ hs.finished)
+      [ Initiator ↦ dh_mix_fin H' D' hs hs.e_priv hs.rs hs1 o
+      | Responder ↦ dh_mix_fin H' D' hs hs.s_priv hs.re hs1 o ] h
+write_token_preserves_finished C' H' D' hs hs1 TokSE ep o h =
+    elim hs.role as
+      (λ rl.
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim
+            (elim rl as (λ _. Result HandshakeState NoiseError)
+              [ Initiator ↦ dh_mix H' D' hs hs.s_priv hs.re
+              | Responder ↦ dh_mix H' D' hs hs.e_priv hs.rs ])
+            [ err e ↦ err e | ok h1 ↦ ok (h1, []) ])
+          (ok (hs1, o)) →
+        hs1.finished ≡ hs.finished)
+      [ Initiator ↦ dh_mix_fin H' D' hs hs.s_priv hs.re hs1 o
+      | Responder ↦ dh_mix_fin H' D' hs hs.e_priv hs.rs hs1 o ] h
+write_token_preserves_finished C' H' D' hs hs1 TokSS ep o h =
+    dh_mix_fin H' D' hs hs.s_priv hs.rs hs1 o h
+write_token_preserves_finished C' H' D' hs hs1 TokPSK ep o h =
+    go_p hs.psk h
+  where
+    go_p :
+        (op : Option Bytes) →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim op
+            [ none ↦ err MissingKey
+            | some pb ↦ ok (record hs { ss = mix_key_and_hash H' hs.ss pb }, []) ])
+          (ok (hs1, o)) →
+        hs1.finished ≡ hs.finished
+    go_p none h1 = absurd (cc h1)
+    go_p (some pb) h1 = grind_qf
+
+write_tokens_preserves_finished :
+    (C' : Cipher) (H' : Hash) (D' : Dh) (hs : HandshakeState)
+    (tks : List Token) (ep : Option Bytes) (hs1 : HandshakeState) (o : Bytes) →
+    write_tokens C' H' D' hs tks ep ≡ ok (hs1, o) →
+    hs1.finished ≡ hs.finished
+unfolding write_tokens
+write_tokens_preserves_finished C' H' D' hs [] ep hs1 o h = grind_qf
+write_tokens_preserves_finished C' H' D' hs (tk ∷ tks) ep hs1 o h =
+    go1 (λ hs' hs2 o' h'. write_tokens_preserves_finished C' H' D' hs' tks ep hs2 o' h')
+      (write_token C' H' D' hs tk ep) refl h
+  where
+    go1 :
+        ((hs' hs2 : HandshakeState) (o' : Bytes) →
+         write_tokens C' H' D' hs' tks ep ≡ ok (hs2, o') →
+         hs2.finished ≡ hs'.finished) →
+        (r1 : Result (HandshakeState × Bytes) NoiseError) →
+        write_token C' H' D' hs tk ep ≡ r1 →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r1
+            [ err e ↦ err e
+            | ok p1 ↦
+                elim (write_tokens C' H' D' p1.0 tks ep)
+                  [ err e ↦ err e | ok p2 ↦ ok (p2.0, p1.1 ++ p2.1) ] ])
+          (ok (hs1, o)) →
+        hs1.finished ≡ hs.finished
+    go1 ih (err e) hr1 h1 = absurd (cc h1)
+    go1 ih (ok p1) hr1 h1 = go2 (write_tokens C' H' D' p1.0 tks ep) refl h1
+      where
+        go2 :
+            (r2 : Result (HandshakeState × Bytes) NoiseError) →
+            write_tokens C' H' D' p1.0 tks ep ≡ r2 →
+            Path (Result (HandshakeState × Bytes) NoiseError)
+              (elim r2 [ err e ↦ err e | ok p2 ↦ ok (p2.0, p1.1 ++ p2.1) ])
+              (ok (hs1, o)) →
+            hs1.finished ≡ hs.finished
+        go2 (err e) hr2 h2 = absurd (cc h2)
+        go2 (ok p2) hr2 h2 =
+            let hs1_eq : hs1 ≡ p2.0 = grind_qf in
+            rw hs1_eq
+              (ih p1.0 p2.0 p2.1 hr2
+               ∙ write_token_preserves_finished C' H' D' hs p1.0 tk ep p1.1 hr1)
+
+dh_mix_fin_r :
+    (H' : Hash) (D' : Dh) (hs : HandshakeState) (a b : Option Bytes)
+    (hs1 : HandshakeState) (m rem : Bytes) →
+    Path (Result (HandshakeState × Bytes) NoiseError)
+      (elim (dh_mix H' D' hs a b) [ err e ↦ err e | ok h1 ↦ ok (h1, m) ])
+      (ok (hs1, rem)) →
+    hs1.finished ≡ hs.finished
+unfolding dh_mix
+dh_mix_fin_r H' D' hs none b hs1 m rem h = absurd (cc h)
+dh_mix_fin_r H' D' hs (some a) none hs1 m rem h = absurd (cc h)
+dh_mix_fin_r H' D' hs (some a) (some b) hs1 m rem h =
+    go_d (D'.dh a b) h
+  where
+    go_d :
+        (r : Option Bytes) →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim
+            (elim r as (λ _. Result HandshakeState NoiseError)
+              [ none ↦ err InvalidDhOutput
+              | some sh ↦ ok (record hs { ss = mix_key H' hs.ss sh }) ])
+            [ err e ↦ err e | ok h1 ↦ ok (h1, m) ])
+          (ok (hs1, rem)) →
+        hs1.finished ≡ hs.finished
+    go_d none h1 = absurd (cc h1)
+    go_d (some sh) h1 = grind_qf
+
+read_token_preserves_finished :
+    (C' : Cipher) (H' : Hash) (D' : Dh) (hs hs1 : HandshakeState)
+    (tk : Token) (m rem : Bytes) →
+    read_token C' H' D' hs tk m ≡ ok (hs1, rem) →
+    hs1.finished ≡ hs.finished
+unfolding read_token
+read_token_preserves_finished C' H' D' hs hs1 TokE m rem h = grind_qf
+read_token_preserves_finished C' H' D' hs hs1 TokS m rem h =
+    let need : ℕ = cond (has_key hs.ss.cs) (DHLEN + TAGLEN) DHLEN in
+    go_len (ltb (length m) need) h
+  where
+    go_len :
+        (b : Bool) →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (cond b
+            (err MessageTooShort)
+            (elim (decrypt_and_hash C' H' hs.ss (take (cond (has_key hs.ss.cs) (DHLEN + TAGLEN) DHLEN) m))
+              [ err p ↦ err p.1
+              | ok p ↦ ok (record hs { ss = p.0; rs = some p.1 }, drop (cond (has_key hs.ss.cs) (DHLEN + TAGLEN) DHLEN) m) ]))
+          (ok (hs1, rem)) →
+        hs1.finished ≡ hs.finished
+    go_len true h1 = absurd (cc h1)
+    go_len false h1 =
+        go_d (decrypt_and_hash C' H' hs.ss (take (cond (has_key hs.ss.cs) (DHLEN + TAGLEN) DHLEN) m)) h1
+      where
+        go_d :
+            (r : Result (SymmetricState × Bytes) (SymmetricState × NoiseError)) →
+            Path (Result (HandshakeState × Bytes) NoiseError)
+              (elim r
+                [ err p ↦ err p.1
+                | ok p ↦ ok (record hs { ss = p.0; rs = some p.1 }, drop (cond (has_key hs.ss.cs) (DHLEN + TAGLEN) DHLEN) m) ])
+              (ok (hs1, rem)) →
+            hs1.finished ≡ hs.finished
+        go_d (err p) h2 = absurd (cc h2)
+        go_d (ok p) h2 = grind_qf
+read_token_preserves_finished C' H' D' hs hs1 TokEE m rem h =
+    dh_mix_fin_r H' D' hs hs.e_priv hs.re hs1 m rem h
+read_token_preserves_finished C' H' D' hs hs1 TokES m rem h =
+    elim hs.role as
+      (λ rl.
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim
+            (elim rl as (λ _. Result HandshakeState NoiseError)
+              [ Initiator ↦ dh_mix H' D' hs hs.e_priv hs.rs
+              | Responder ↦ dh_mix H' D' hs hs.s_priv hs.re ])
+            [ err e ↦ err e | ok h1 ↦ ok (h1, m) ])
+          (ok (hs1, rem)) →
+        hs1.finished ≡ hs.finished)
+      [ Initiator ↦ dh_mix_fin_r H' D' hs hs.e_priv hs.rs hs1 m rem
+      | Responder ↦ dh_mix_fin_r H' D' hs hs.s_priv hs.re hs1 m rem ] h
+read_token_preserves_finished C' H' D' hs hs1 TokSE m rem h =
+    elim hs.role as
+      (λ rl.
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim
+            (elim rl as (λ _. Result HandshakeState NoiseError)
+              [ Initiator ↦ dh_mix H' D' hs hs.s_priv hs.re
+              | Responder ↦ dh_mix H' D' hs hs.e_priv hs.rs ])
+            [ err e ↦ err e | ok h1 ↦ ok (h1, m) ])
+          (ok (hs1, rem)) →
+        hs1.finished ≡ hs.finished)
+      [ Initiator ↦ dh_mix_fin_r H' D' hs hs.s_priv hs.re hs1 m rem
+      | Responder ↦ dh_mix_fin_r H' D' hs hs.e_priv hs.rs hs1 m rem ] h
+read_token_preserves_finished C' H' D' hs hs1 TokSS m rem h =
+    dh_mix_fin_r H' D' hs hs.s_priv hs.rs hs1 m rem h
+read_token_preserves_finished C' H' D' hs hs1 TokPSK m rem h =
+    go_p hs.psk h
+  where
+    go_p :
+        (op : Option Bytes) →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim op
+            [ none ↦ err MissingKey
+            | some pb ↦ ok (record hs { ss = mix_key_and_hash H' hs.ss pb }, m) ])
+          (ok (hs1, rem)) →
+        hs1.finished ≡ hs.finished
+    go_p none h1 = absurd (cc h1)
+    go_p (some pb) h1 = grind_qf
+
+read_tokens_preserves_finished :
+    (C' : Cipher) (H' : Hash) (D' : Dh) (hs : HandshakeState)
+    (tks : List Token) (m : Bytes) (hs1 : HandshakeState) (rem : Bytes) →
+    read_tokens C' H' D' hs tks m ≡ ok (hs1, rem) →
+    hs1.finished ≡ hs.finished
+unfolding read_tokens
+read_tokens_preserves_finished C' H' D' hs [] m hs1 rem h = grind_qf
+read_tokens_preserves_finished C' H' D' hs (tk ∷ tks) m hs1 rem h =
+    go1 (λ hs' m' hs2 rem' h'. read_tokens_preserves_finished C' H' D' hs' tks m' hs2 rem' h')
+      (read_token C' H' D' hs tk m) refl h
+  where
+    go1 :
+        ((hs' : HandshakeState) (m' : Bytes) (hs2 : HandshakeState) (rem' : Bytes) →
+         read_tokens C' H' D' hs' tks m' ≡ ok (hs2, rem') →
+         hs2.finished ≡ hs'.finished) →
+        (r1 : Result (HandshakeState × Bytes) NoiseError) →
+        read_token C' H' D' hs tk m ≡ r1 →
+        Path (Result (HandshakeState × Bytes) NoiseError)
+          (elim r1 [ err e ↦ err e | ok p1 ↦ read_tokens C' H' D' p1.0 tks p1.1 ])
+          (ok (hs1, rem)) →
+        hs1.finished ≡ hs.finished
+    go1 ih (err e) hr1 h1 = absurd (cc h1)
+    go1 ih (ok p1) hr1 h1 =
+        ih p1.0 p1.1 hs1 rem h1
+        ∙ read_token_preserves_finished C' H' D' hs p1.0 tk m p1.1 hr1
+
+-- Full message-level synchronization: Initiator writes, Responder reads
+pub sync_message_I_to_R :
+    (C : Cipher) (H : Hash) (D : Dh)
+    (pat_msg : List Token) (rest : List (List Token)) (rsI rsR : Bool)
+    (hsI hsR hsI' : HandshakeState) (eph : Option Bytes) (pt wire : Bytes) →
+    Synced D hsI hsR →
+    StaticKnown rsI hsI.rs hsR.s_pub →
+    StaticKnown rsR hsR.rs hsI.s_pub →
+    valid_tokens_I2R rsI rsR pat_msg ≡ true →
+    hsI.finished ≡ false →
+    hsR.finished ≡ false →
+    hsI.my_turn ≡ true →
+    hsR.my_turn ≡ false →
+    hsI.msg_patterns ≡ pat_msg ∷ rest →
+    hsR.msg_patterns ≡ pat_msg ∷ rest →
+    write_message C H D hsI eph pt ≡ ok (hsI', wire) →
+    (hsR' : HandshakeState)
+    × (read_message C H D hsR wire ≡ ok (hsR', pt))
+    × Synced D hsI' hsR'
+    × StaticKnown rsI hsI'.rs hsR'.s_pub
+    × StaticKnown (cond (has_tok_s pat_msg) true rsR) hsR'.rs hsI'.s_pub
+    × (hsI'.finished ≡ false) × (hsR'.finished ≡ false)
+    × (hsI'.my_turn ≡ false) × (hsR'.my_turn ≡ true)
+    × (hsI'.msg_patterns ≡ rest) × (hsR'.msg_patterns ≡ rest)
+unfolding write_message read_message
+sync_message_I_to_R C H D pat_msg rest rsI rsR hsI hsR hsI' eph pt wire
+    sy kI kR hv hfinI hfinR htI htR hpI hpR hw =
+    go_fin hsI.finished hsI.my_turn hsI.msg_patterns hfinI htI hpI hw
+  where
+    go_fin :
+        (fin turn : Bool) (pats : List (List Token)) →
+        fin ≡ false →
+        turn ≡ true →
+        pats ≡ pat_msg ∷ rest →
+        Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+          (cond fin
+            (err (hsI, InvalidPatternState))
+            (cond turn
+              (elim pats
+                [ [] ↦ err (hsI, InvalidPatternState)
+                | pm ∷ rp ↦
+                    elim (write_tokens C H D hsI pm eph)
+                      [ err e ↦ err (hsI, e)
+                      | ok p1 ↦
+                          elim (encrypt_and_hash C H p1.0.ss pt)
+                            [ err e ↦ err (hsI, e.1)
+                            | ok p2 ↦
+                                let msg : Bytes = p1.1 ++ p2.1 in
+                                cond (ltb MAX_MESSAGE_LEN (length msg))
+                                  (err (hsI, MessageTooLong))
+                                  (ok
+                                    ( record p1.0
+                                        { ss = p2.0
+                                        ; msg_patterns = rp
+                                        ; my_turn = false
+                                        }
+                                    , msg
+                                    )) ] ] ])
+              (err (hsI, InvalidPatternState))))
+          (ok (hsI', wire)) →
+        (hsR' : HandshakeState)
+        × Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+            (cond hsR.finished
+              (err (hsR, InvalidPatternState))
+              (cond hsR.my_turn
+                (err (hsR, InvalidPatternState))
+                (cond (ltb MAX_MESSAGE_LEN (length wire))
+                  (err (hsR, MessageTooLong))
+                  (elim hsR.msg_patterns
+                    [ [] ↦ err (hsR, InvalidPatternState)
+                    | pm ∷ rp ↦
+                        elim (read_tokens C H D hsR pm wire)
+                          [ err e ↦ err (hsR, e)
+                          | ok p1 ↦
+                              elim (decrypt_and_hash C H p1.0.ss p1.1)
+                                [ err e ↦ err (hsR, e.1)
+                                | ok p2 ↦
+                                    ok
+                                      ( record p1.0
+                                          { ss = p2.0
+                                          ; msg_patterns = rp
+                                          ; my_turn = true
+                                          }
+                                      , p2.1
+                                      ) ] ] ]))))
+            (ok (hsR', pt))
+        × Synced D hsI' hsR'
+        × StaticKnown rsI hsI'.rs hsR'.s_pub
+        × StaticKnown (cond (has_tok_s pat_msg) true rsR) hsR'.rs hsI'.s_pub
+        × (hsI'.finished ≡ false) × (hsR'.finished ≡ false)
+        × (hsI'.my_turn ≡ false) × (hsR'.my_turn ≡ true)
+        × (hsI'.msg_patterns ≡ rest) × (hsR'.msg_patterns ≡ rest)
+    go_fin true turn pats hf ht hp h1 = absurd (cc hf)
+    go_fin false false pats hf ht hp h1 = absurd (cc ht)
+    go_fin false true [] hf ht hp h1 = absurd (cc hp)
+    go_fin false true (pm ∷ rp) hf ht hp h1 =
+        go_wt (cc hp) (cc hp) (write_tokens C H D hsI pm eph) refl h1
+      where
+        go_wt :
+            (pm_eq : pm ≡ pat_msg) (rp_eq : rp ≡ rest)
+            (r1 : Result (HandshakeState × Bytes) NoiseError) →
+            write_tokens C H D hsI pm eph ≡ r1 →
+            Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+              (elim r1
+                [ err e ↦ err (hsI, e)
+                | ok p1 ↦
+                    elim (encrypt_and_hash C H p1.0.ss pt)
+                      [ err e ↦ err (hsI, e.1)
+                      | ok p2 ↦
+                          let msg : Bytes = p1.1 ++ p2.1 in
+                          cond (ltb MAX_MESSAGE_LEN (length msg))
+                            (err (hsI, MessageTooLong))
+                            (ok
+                              ( record p1.0
+                                  { ss = p2.0
+                                  ; msg_patterns = rp
+                                  ; my_turn = false
+                                  }
+                              , msg
+                              )) ] ])
+              (ok (hsI', wire)) →
+            (hsR' : HandshakeState)
+            × Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+                (cond hsR.finished
+                  (err (hsR, InvalidPatternState))
+                  (cond hsR.my_turn
+                    (err (hsR, InvalidPatternState))
+                    (cond (ltb MAX_MESSAGE_LEN (length wire))
+                      (err (hsR, MessageTooLong))
+                      (elim hsR.msg_patterns
+                        [ [] ↦ err (hsR, InvalidPatternState)
+                        | pm' ∷ rp' ↦
+                            elim (read_tokens C H D hsR pm' wire)
+                              [ err e ↦ err (hsR, e)
+                              | ok p1 ↦
+                                  elim (decrypt_and_hash C H p1.0.ss p1.1)
+                                    [ err e ↦ err (hsR, e.1)
+                                    | ok p2 ↦
+                                        ok
+                                          ( record p1.0
+                                              { ss = p2.0
+                                              ; msg_patterns = rp'
+                                              ; my_turn = true
+                                              }
+                                          , p2.1
+                                          ) ] ] ]))))
+                (ok (hsR', pt))
+            × Synced D hsI' hsR'
+            × StaticKnown rsI hsI'.rs hsR'.s_pub
+            × StaticKnown (cond (has_tok_s pat_msg) true rsR) hsR'.rs hsI'.s_pub
+            × (hsI'.finished ≡ false) × (hsR'.finished ≡ false)
+            × (hsI'.my_turn ≡ false) × (hsR'.my_turn ≡ true)
+            × (hsI'.msg_patterns ≡ rest) × (hsR'.msg_patterns ≡ rest)
+        go_wt pm_eq rp_eq (err e) hr1 h2 = absurd (cc h2)
+        go_wt pm_eq rp_eq (ok p1) hr1 h2 = go_eh (encrypt_and_hash C H p1.0.ss pt) refl h2
+          where
+            go_eh :
+                (r2 : Result (SymmetricState × Bytes) (SymmetricState × NoiseError)) →
+                encrypt_and_hash C H p1.0.ss pt ≡ r2 →
+                Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+                  (elim r2
+                    [ err e ↦ err (hsI, e.1)
+                    | ok p2 ↦
+                        let msg : Bytes = p1.1 ++ p2.1 in
+                        cond (ltb MAX_MESSAGE_LEN (length msg))
+                          (err (hsI, MessageTooLong))
+                          (ok
+                            ( record p1.0
+                                { ss = p2.0
+                                ; msg_patterns = rp
+                                ; my_turn = false
+                                }
+                            , msg
+                            )) ])
+                  (ok (hsI', wire)) →
+                (hsR' : HandshakeState)
+                × Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+                    (cond hsR.finished
+                      (err (hsR, InvalidPatternState))
+                      (cond hsR.my_turn
+                        (err (hsR, InvalidPatternState))
+                        (cond (ltb MAX_MESSAGE_LEN (length wire))
+                          (err (hsR, MessageTooLong))
+                          (elim hsR.msg_patterns
+                            [ [] ↦ err (hsR, InvalidPatternState)
+                            | pm' ∷ rp' ↦
+                                elim (read_tokens C H D hsR pm' wire)
+                                  [ err e ↦ err (hsR, e)
+                                  | ok p1' ↦
+                                      elim (decrypt_and_hash C H p1'.0.ss p1'.1)
+                                        [ err e ↦ err (hsR, e.1)
+                                        | ok p2' ↦
+                                            ok
+                                              ( record p1'.0
+                                                  { ss = p2'.0
+                                                  ; msg_patterns = rp'
+                                                  ; my_turn = true
+                                                  }
+                                              , p2'.1
+                                              ) ] ] ]))))
+                    (ok (hsR', pt))
+                × Synced D hsI' hsR'
+                × StaticKnown rsI hsI'.rs hsR'.s_pub
+                × StaticKnown (cond (has_tok_s pat_msg) true rsR) hsR'.rs hsI'.s_pub
+                × (hsI'.finished ≡ false) × (hsR'.finished ≡ false)
+                × (hsI'.my_turn ≡ false) × (hsR'.my_turn ≡ true)
+                × (hsI'.msg_patterns ≡ rest) × (hsR'.msg_patterns ≡ rest)
+            go_eh (err e) hr2 h3 = absurd (cc h3)
+            go_eh (ok p2) hr2 h3 =
+                let not_long : ltb MAX_MESSAGE_LEN (length (p1.1 ++ p2.1)) ≡ false = grind_qf in
+                let wire_eq : wire ≡ p1.1 ++ p2.1 = grind_qf in
+                let hsI'_eq :
+                      hsI' ≡ record p1.0 { ss = p2.0; msg_patterns = rp; my_turn = false } =
+                      grind_qf
+                in
+                let hr1' : write_tokens C H D hsI pat_msg eph ≡ ok p1 = rw pm_eq at hr1 in
+                let st =
+                      sync_tokens_I_to_R C H D pat_msg rsI rsR hsI hsR p1.0 eph p1.1 p2.1
+                        sy kI kR hv hr1'
+                in
+                let hsR1 : HandshakeState = st.0 in
+                let hdec : decrypt_and_hash C H hsR1.ss p2.1 ≡ ok (p2.0, pt) =
+                      rw (← st.2.ss_eq) (symmetric_state_round_trip C H p1.0.ss p2.0 pt p2.1 hr2)
+                in
+                let hsR' : HandshakeState =
+                      record hsR1 { ss = p2.0; msg_patterns = rest; my_turn = true }
+                in
+                let hread :
+                      Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+                        (cond hsR.finished
+                          (err (hsR, InvalidPatternState))
+                          (cond hsR.my_turn
+                            (err (hsR, InvalidPatternState))
+                            (cond (ltb MAX_MESSAGE_LEN (length wire))
+                              (err (hsR, MessageTooLong))
+                              (elim hsR.msg_patterns
+                                [ [] ↦ err (hsR, InvalidPatternState)
+                                | pm' ∷ rp' ↦
+                                    elim (read_tokens C H D hsR pm' wire)
+                                      [ err e ↦ err (hsR, e)
+                                      | ok p1' ↦
+                                          elim (decrypt_and_hash C H p1'.0.ss p1'.1)
+                                            [ err e ↦ err (hsR, e.1)
+                                            | ok p2' ↦
+                                                ok
+                                                  ( record p1'.0
+                                                      { ss = p2'.0
+                                                      ; msg_patterns = rp'
+                                                      ; my_turn = true
+                                                      }
+                                                  , p2'.1
+                                                  ) ] ] ]))))
+                        (ok (hsR', pt)) =
+                      simp (hfinR, htR, wire_eq, not_long, hpR, st.1, hdec)
+                in
+                let sy' : Synced D hsI' hsR' =
+                      record
+                        { ss_eq = rw hsI'_eq refl
+                        ; role_I = rw hsI'_eq st.2.role_I
+                        ; role_R = st.2.role_R
+                        ; psk_flag_eq = rw hsI'_eq st.2.psk_flag_eq
+                        ; psk_eq = rw hsI'_eq st.2.psk_eq
+                        ; sI_pub_ok = rw hsI'_eq st.2.sI_pub_ok
+                        ; sR_pub_ok = st.2.sR_pub_ok
+                        ; eI_pub_ok = rw hsI'_eq st.2.eI_pub_ok
+                        ; eR_pub_ok = st.2.eR_pub_ok
+                        ; reI_eq = rw hsI'_eq st.2.reI_eq
+                        ; reR_eq = rw hsI'_eq st.2.reR_eq
+                        }
+                in
+                let fin_p1 : p1.0.finished ≡ false =
+                      write_tokens_preserves_finished C H D hsI pat_msg eph p1.0 p1.1 hr1' ∙ hfinI
+                in
+                let fin_R1 : hsR1.finished ≡ false =
+                      read_tokens_preserves_finished C H D hsR pat_msg (p1.1 ++ p2.1) hsR1 p2.1 st.1
+                        ∙ hfinR
+                in
+                ( hsR'
+                , hread
+                , sy'
+                , rw hsI'_eq st.3
+                , rw hsI'_eq st.4
+                , rw hsI'_eq fin_p1
+                , fin_R1
+                , rw hsI'_eq refl
+                , refl
+                , rw hsI'_eq rp_eq
+                , refl
+                )
+
+-- Full message-level synchronization: Responder writes, Initiator reads
+pub sync_message_R_to_I :
+    (C : Cipher) (H : Hash) (D : Dh)
+    (pat_msg : List Token) (rest : List (List Token)) (rsI rsR : Bool)
+    (hsI hsR hsR' : HandshakeState) (eph : Option Bytes) (pt wire : Bytes) →
+    Synced D hsI hsR →
+    StaticKnown rsI hsI.rs hsR.s_pub →
+    StaticKnown rsR hsR.rs hsI.s_pub →
+    valid_tokens_R2I rsI rsR pat_msg ≡ true →
+    hsI.finished ≡ false →
+    hsR.finished ≡ false →
+    hsI.my_turn ≡ false →
+    hsR.my_turn ≡ true →
+    hsI.msg_patterns ≡ pat_msg ∷ rest →
+    hsR.msg_patterns ≡ pat_msg ∷ rest →
+    write_message C H D hsR eph pt ≡ ok (hsR', wire) →
+    (hsI' : HandshakeState)
+    × (read_message C H D hsI wire ≡ ok (hsI', pt))
+    × Synced D hsI' hsR'
+    × StaticKnown (cond (has_tok_s pat_msg) true rsI) hsI'.rs hsR'.s_pub
+    × StaticKnown rsR hsR'.rs hsI'.s_pub
+    × (hsI'.finished ≡ false) × (hsR'.finished ≡ false)
+    × (hsI'.my_turn ≡ true) × (hsR'.my_turn ≡ false)
+    × (hsI'.msg_patterns ≡ rest) × (hsR'.msg_patterns ≡ rest)
+unfolding write_message read_message
+sync_message_R_to_I C H D pat_msg rest rsI rsR hsI hsR hsR' eph pt wire
+    sy kI kR hv hfinI hfinR htI htR hpI hpR hw =
+    go_fin hsR.finished hsR.my_turn hsR.msg_patterns hfinR htR hpR hw
+  where
+    go_fin :
+        (fin turn : Bool) (pats : List (List Token)) →
+        fin ≡ false →
+        turn ≡ true →
+        pats ≡ pat_msg ∷ rest →
+        Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+          (cond fin
+            (err (hsR, InvalidPatternState))
+            (cond turn
+              (elim pats
+                [ [] ↦ err (hsR, InvalidPatternState)
+                | pm ∷ rp ↦
+                    elim (write_tokens C H D hsR pm eph)
+                      [ err e ↦ err (hsR, e)
+                      | ok p1 ↦
+                          elim (encrypt_and_hash C H p1.0.ss pt)
+                            [ err e ↦ err (hsR, e.1)
+                            | ok p2 ↦
+                                let msg : Bytes = p1.1 ++ p2.1 in
+                                cond (ltb MAX_MESSAGE_LEN (length msg))
+                                  (err (hsR, MessageTooLong))
+                                  (ok
+                                    ( record p1.0
+                                        { ss = p2.0
+                                        ; msg_patterns = rp
+                                        ; my_turn = false
+                                        }
+                                    , msg
+                                    )) ] ] ])
+              (err (hsR, InvalidPatternState))))
+          (ok (hsR', wire)) →
+        (hsI' : HandshakeState)
+        × Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+            (cond hsI.finished
+              (err (hsI, InvalidPatternState))
+              (cond hsI.my_turn
+                (err (hsI, InvalidPatternState))
+                (cond (ltb MAX_MESSAGE_LEN (length wire))
+                  (err (hsI, MessageTooLong))
+                  (elim hsI.msg_patterns
+                    [ [] ↦ err (hsI, InvalidPatternState)
+                    | pm ∷ rp ↦
+                        elim (read_tokens C H D hsI pm wire)
+                          [ err e ↦ err (hsI, e)
+                          | ok p1 ↦
+                              elim (decrypt_and_hash C H p1.0.ss p1.1)
+                                [ err e ↦ err (hsI, e.1)
+                                | ok p2 ↦
+                                    ok
+                                      ( record p1.0
+                                          { ss = p2.0
+                                          ; msg_patterns = rp
+                                          ; my_turn = true
+                                          }
+                                      , p2.1
+                                      ) ] ] ]))))
+            (ok (hsI', pt))
+        × Synced D hsI' hsR'
+        × StaticKnown (cond (has_tok_s pat_msg) true rsI) hsI'.rs hsR'.s_pub
+        × StaticKnown rsR hsR'.rs hsI'.s_pub
+        × (hsI'.finished ≡ false) × (hsR'.finished ≡ false)
+        × (hsI'.my_turn ≡ true) × (hsR'.my_turn ≡ false)
+        × (hsI'.msg_patterns ≡ rest) × (hsR'.msg_patterns ≡ rest)
+    go_fin true turn pats hf ht hp h1 = absurd (cc hf)
+    go_fin false false pats hf ht hp h1 = absurd (cc ht)
+    go_fin false true [] hf ht hp h1 = absurd (cc hp)
+    go_fin false true (pm ∷ rp) hf ht hp h1 =
+        go_wt (cc hp) (cc hp) (write_tokens C H D hsR pm eph) refl h1
+      where
+        go_wt :
+            (pm_eq : pm ≡ pat_msg) (rp_eq : rp ≡ rest)
+            (r1 : Result (HandshakeState × Bytes) NoiseError) →
+            write_tokens C H D hsR pm eph ≡ r1 →
+            Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+              (elim r1
+                [ err e ↦ err (hsR, e)
+                | ok p1 ↦
+                    elim (encrypt_and_hash C H p1.0.ss pt)
+                      [ err e ↦ err (hsR, e.1)
+                      | ok p2 ↦
+                          let msg : Bytes = p1.1 ++ p2.1 in
+                          cond (ltb MAX_MESSAGE_LEN (length msg))
+                            (err (hsR, MessageTooLong))
+                            (ok
+                              ( record p1.0
+                                  { ss = p2.0
+                                  ; msg_patterns = rp
+                                  ; my_turn = false
+                                  }
+                              , msg
+                              )) ] ])
+              (ok (hsR', wire)) →
+            (hsI' : HandshakeState)
+            × Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+                (cond hsI.finished
+                  (err (hsI, InvalidPatternState))
+                  (cond hsI.my_turn
+                    (err (hsI, InvalidPatternState))
+                    (cond (ltb MAX_MESSAGE_LEN (length wire))
+                      (err (hsI, MessageTooLong))
+                      (elim hsI.msg_patterns
+                        [ [] ↦ err (hsI, InvalidPatternState)
+                        | pm' ∷ rp' ↦
+                            elim (read_tokens C H D hsI pm' wire)
+                              [ err e ↦ err (hsI, e)
+                              | ok p1 ↦
+                                  elim (decrypt_and_hash C H p1.0.ss p1.1)
+                                    [ err e ↦ err (hsI, e.1)
+                                    | ok p2 ↦
+                                        ok
+                                          ( record p1.0
+                                              { ss = p2.0
+                                              ; msg_patterns = rp'
+                                              ; my_turn = true
+                                              }
+                                          , p2.1
+                                          ) ] ] ]))))
+                (ok (hsI', pt))
+            × Synced D hsI' hsR'
+            × StaticKnown (cond (has_tok_s pat_msg) true rsI) hsI'.rs hsR'.s_pub
+            × StaticKnown rsR hsR'.rs hsI'.s_pub
+            × (hsI'.finished ≡ false) × (hsR'.finished ≡ false)
+            × (hsI'.my_turn ≡ true) × (hsR'.my_turn ≡ false)
+            × (hsI'.msg_patterns ≡ rest) × (hsR'.msg_patterns ≡ rest)
+        go_wt pm_eq rp_eq (err e) hr1 h2 = absurd (cc h2)
+        go_wt pm_eq rp_eq (ok p1) hr1 h2 = go_eh (encrypt_and_hash C H p1.0.ss pt) refl h2
+          where
+            go_eh :
+                (r2 : Result (SymmetricState × Bytes) (SymmetricState × NoiseError)) →
+                encrypt_and_hash C H p1.0.ss pt ≡ r2 →
+                Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+                  (elim r2
+                    [ err e ↦ err (hsR, e.1)
+                    | ok p2 ↦
+                        let msg : Bytes = p1.1 ++ p2.1 in
+                        cond (ltb MAX_MESSAGE_LEN (length msg))
+                          (err (hsR, MessageTooLong))
+                          (ok
+                            ( record p1.0
+                                { ss = p2.0
+                                ; msg_patterns = rp
+                                ; my_turn = false
+                                }
+                            , msg
+                            )) ])
+                  (ok (hsR', wire)) →
+                (hsI' : HandshakeState)
+                × Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+                    (cond hsI.finished
+                      (err (hsI, InvalidPatternState))
+                      (cond hsI.my_turn
+                        (err (hsI, InvalidPatternState))
+                        (cond (ltb MAX_MESSAGE_LEN (length wire))
+                          (err (hsI, MessageTooLong))
+                          (elim hsI.msg_patterns
+                            [ [] ↦ err (hsI, InvalidPatternState)
+                            | pm' ∷ rp' ↦
+                                elim (read_tokens C H D hsI pm' wire)
+                                  [ err e ↦ err (hsI, e)
+                                  | ok p1' ↦
+                                      elim (decrypt_and_hash C H p1'.0.ss p1'.1)
+                                        [ err e ↦ err (hsI, e.1)
+                                        | ok p2' ↦
+                                            ok
+                                              ( record p1'.0
+                                                  { ss = p2'.0
+                                                  ; msg_patterns = rp'
+                                                  ; my_turn = true
+                                                  }
+                                              , p2'.1
+                                              ) ] ] ]))))
+                    (ok (hsI', pt))
+                × Synced D hsI' hsR'
+                × StaticKnown (cond (has_tok_s pat_msg) true rsI) hsI'.rs hsR'.s_pub
+                × StaticKnown rsR hsR'.rs hsI'.s_pub
+                × (hsI'.finished ≡ false) × (hsR'.finished ≡ false)
+                × (hsI'.my_turn ≡ true) × (hsR'.my_turn ≡ false)
+                × (hsI'.msg_patterns ≡ rest) × (hsR'.msg_patterns ≡ rest)
+            go_eh (err e) hr2 h3 = absurd (cc h3)
+            go_eh (ok p2) hr2 h3 =
+                let not_long : ltb MAX_MESSAGE_LEN (length (p1.1 ++ p2.1)) ≡ false = grind_qf in
+                let wire_eq : wire ≡ p1.1 ++ p2.1 = grind_qf in
+                let hsR'_eq :
+                      hsR' ≡ record p1.0 { ss = p2.0; msg_patterns = rp; my_turn = false } =
+                      grind_qf
+                in
+                let hr1' : write_tokens C H D hsR pat_msg eph ≡ ok p1 = rw pm_eq at hr1 in
+                let st =
+                      sync_tokens_R_to_I C H D pat_msg rsI rsR hsI hsR p1.0 eph p1.1 p2.1
+                        sy kI kR hv hr1'
+                in
+                let hsI1 : HandshakeState = st.0 in
+                let hdec : decrypt_and_hash C H hsI1.ss p2.1 ≡ ok (p2.0, pt) =
+                      rw st.2.ss_eq (symmetric_state_round_trip C H p1.0.ss p2.0 pt p2.1 hr2)
+                in
+                let hsI' : HandshakeState =
+                      record hsI1 { ss = p2.0; msg_patterns = rest; my_turn = true }
+                in
+                let hread :
+                      Path (Result (HandshakeState × Bytes) (HandshakeState × NoiseError))
+                        (cond hsI.finished
+                          (err (hsI, InvalidPatternState))
+                          (cond hsI.my_turn
+                            (err (hsI, InvalidPatternState))
+                            (cond (ltb MAX_MESSAGE_LEN (length wire))
+                              (err (hsI, MessageTooLong))
+                              (elim hsI.msg_patterns
+                                [ [] ↦ err (hsI, InvalidPatternState)
+                                | pm' ∷ rp' ↦
+                                    elim (read_tokens C H D hsI pm' wire)
+                                      [ err e ↦ err (hsI, e)
+                                      | ok p1' ↦
+                                          elim (decrypt_and_hash C H p1'.0.ss p1'.1)
+                                            [ err e ↦ err (hsI, e.1)
+                                            | ok p2' ↦
+                                                ok
+                                                  ( record p1'.0
+                                                      { ss = p2'.0
+                                                      ; msg_patterns = rp'
+                                                      ; my_turn = true
+                                                      }
+                                                  , p2'.1
+                                                  ) ] ] ]))))
+                        (ok (hsI', pt)) =
+                      simp (hfinI, htI, wire_eq, not_long, hpI, st.1, hdec)
+                in
+                let sy' : Synced D hsI' hsR' =
+                      record
+                        { ss_eq = rw hsR'_eq refl
+                        ; role_I = st.2.role_I
+                        ; role_R = rw hsR'_eq st.2.role_R
+                        ; psk_flag_eq = rw hsR'_eq st.2.psk_flag_eq
+                        ; psk_eq = rw hsR'_eq st.2.psk_eq
+                        ; sI_pub_ok = st.2.sI_pub_ok
+                        ; sR_pub_ok = rw hsR'_eq st.2.sR_pub_ok
+                        ; eI_pub_ok = st.2.eI_pub_ok
+                        ; eR_pub_ok = rw hsR'_eq st.2.eR_pub_ok
+                        ; reI_eq = rw hsR'_eq st.2.reI_eq
+                        ; reR_eq = rw hsR'_eq st.2.reR_eq
+                        }
+                in
+                let fin_p1 : p1.0.finished ≡ false =
+                      write_tokens_preserves_finished C H D hsR pat_msg eph p1.0 p1.1 hr1' ∙ hfinR
+                in
+                let fin_I1 : hsI1.finished ≡ false =
+                      read_tokens_preserves_finished C H D hsI pat_msg (p1.1 ++ p2.1) hsI1 p2.1 st.1
+                        ∙ hfinI
+                in
+                ( hsI'
+                , hread
+                , sy'
+                , rw hsR'_eq st.3
+                , rw hsR'_eq st.4
+                , fin_I1
+                , rw hsR'_eq fin_p1
+                , refl
+                , rw hsR'_eq refl
+                , refl
+                , rw hsR'_eq rp_eq
+                )
+
+-- ============================================================================
+-- Split / into_transport Agreement Lemma
+-- ============================================================================
+
+pub into_transport_agreement :
+    (H : Hash) (D : Dh) (hsI hsR : HandshakeState) →
+    Synced D hsI hsR →
+    hsI.finished ≡ false →
+    hsR.finished ≡ false →
+    hsI.msg_patterns ≡ [] →
+    hsR.msg_patterns ≡ [] →
+    (hsI' hsR' : HandshakeState) × (tsI tsR : TransportState)
+    × (into_transport H hsI ≡ ok (hsI', tsI))
+    × (into_transport H hsR ≡ ok (hsR', tsR))
+    × (tsI.tx ≡ tsR.rx)
+    × (tsI.rx ≡ tsR.tx)
+    × (tsI.handshake_hash ≡ tsR.handshake_hash)
+    × (hsI'.finished ≡ true) × (hsR'.finished ≡ true)
+unfolding into_transport
+into_transport_agreement H D hsI hsR sy hfinI hfinR hpI hpR =
+    let spI = split H hsI.ss in
+    let spR = split H hsR.ss in
+    let tsI : TransportState = record { tx = spI.0; rx = spI.1; handshake_hash = spI.2 } in
+    let tsR : TransportState = record { tx = spR.1; rx = spR.0; handshake_hash = spR.2 } in
+    let hsI' : HandshakeState = record hsI { finished = true } in
+    let hsR' : HandshakeState = record hsR { finished = true } in
+    ( hsI'
+    , hsR'
+    , tsI
+    , tsR
+    , simp (hfinI, hpI, sy.role_I)
+    , simp (hfinR, hpR, sy.role_R)
+    , rw sy.ss_eq refl
+    , rw sy.ss_eq refl
+    , rw sy.ss_eq refl
+    , refl
+    , refl
+    )
+
+-- ============================================================================
+-- Theorem 3: Handshake Agreement Theorem for ALL 5 Patterns
+--            (NN, NK, XX, IK, IKpsk2)
+-- ============================================================================
+
+-- 3a. Pattern NN: -> e, <- e, ee
+pub handshake_agreement_NN :
+    (C : Cipher) (H : Hash) (D : Dh) (protocol_name prologue : Bytes)
+    (eI eR pt1 pt2 : Bytes)
+    (hsI1 hsR2 : HandshakeState) (wire1 wire2 : Bytes) →
+    let hsI0 = initialize_handshake H D NN Initiator protocol_name prologue none none none in
+    let hsR0 = initialize_handshake H D NN Responder protocol_name prologue none none none in
+    write_message C H D hsI0 (some eI) pt1 ≡ ok (hsI1, wire1) →
+    (hsR1 : HandshakeState)
+    × (read_message C H D hsR0 wire1 ≡ ok (hsR1, pt1))
+    × (write_message C H D hsR1 (some eR) pt2 ≡ ok (hsR2, wire2) →
+        (hsI2 hsI_fin hsR_fin : HandshakeState) × (tsI tsR : TransportState)
+        × (read_message C H D hsI1 wire2 ≡ ok (hsI2, pt2))
+        × (into_transport H hsI2 ≡ ok (hsI_fin, tsI))
+        × (into_transport H hsR2 ≡ ok (hsR_fin, tsR))
+        × (tsI.tx ≡ tsR.rx)
+        × (tsI.rx ≡ tsR.tx)
+        × (tsI.handshake_hash ≡ tsR.handshake_hash))
+unfolding initialize_handshake
+handshake_agreement_NN C H D name pro eI eR pt1 pt2 hsI1 hsR2 wire1 wire2 hw1 =
+    let hsI0 = initialize_handshake H D NN Initiator name pro none none none in
+    let hsR0 = initialize_handshake H D NN Responder name pro none none none in
+    let sy0 : Synced D hsI0 hsR0 =
+          record
+            { ss_eq = refl; role_I = refl; role_R = refl; psk_flag_eq = refl; psk_eq = refl
+            ; sI_pub_ok = refl; sR_pub_ok = refl; eI_pub_ok = refl; eR_pub_ok = refl
+            ; reI_eq = refl; reR_eq = refl }
+    in
+    let m1 =
+          sync_message_I_to_R C H D [ TokE ] [ [ TokE, TokEE ] ] false false
+            hsI0 hsR0 hsI1 (some eI) pt1 wire1
+            sy0 tt tt refl refl refl refl refl refl refl hw1
+    in
+    ( m1.0
+    , m1.1
+    , λ hw2.
+        let m2 =
+              sync_message_R_to_I C H D [ TokE, TokEE ] [] false false
+                hsI1 m1.0 hsR2 (some eR) pt2 wire2
+                m1.2 m1.3 m1.4 refl m1.5 m1.6 m1.7 m1.8 m1.9 m1.10 hw2
+        in
+        let sp = into_transport_agreement H D m2.0 hsR2 m2.2 m2.5 m2.6 m2.9 m2.10 in
+        (m2.0, sp.0, sp.1, sp.2, sp.3, m2.1, sp.4, sp.5, sp.6, sp.7, sp.8)
+    )
+
+-- 3b. Pattern NK: <- s ... -> e, es, <- e, ee
+pub handshake_agreement_NK :
+    (C : Cipher) (H : Hash) (D : Dh) (protocol_name prologue : Bytes)
+    (sR eI eR pt1 pt2 : Bytes)
+    (hsI1 hsR2 : HandshakeState) (wire1 wire2 : Bytes) →
+    let hsI0 = initialize_handshake H D NK Initiator protocol_name prologue none (some (D.derive_public sR)) none in
+    let hsR0 = initialize_handshake H D NK Responder protocol_name prologue (some sR) none none in
+    write_message C H D hsI0 (some eI) pt1 ≡ ok (hsI1, wire1) →
+    (hsR1 : HandshakeState)
+    × (read_message C H D hsR0 wire1 ≡ ok (hsR1, pt1))
+    × (write_message C H D hsR1 (some eR) pt2 ≡ ok (hsR2, wire2) →
+        (hsI2 hsI_fin hsR_fin : HandshakeState) × (tsI tsR : TransportState)
+        × (read_message C H D hsI1 wire2 ≡ ok (hsI2, pt2))
+        × (into_transport H hsI2 ≡ ok (hsI_fin, tsI))
+        × (into_transport H hsR2 ≡ ok (hsR_fin, tsR))
+        × (tsI.tx ≡ tsR.rx)
+        × (tsI.rx ≡ tsR.tx)
+        × (tsI.handshake_hash ≡ tsR.handshake_hash))
+unfolding initialize_handshake
+handshake_agreement_NK C H D name pro sR eI eR pt1 pt2 hsI1 hsR2 wire1 wire2 hw1 =
+    let hsI0 = initialize_handshake H D NK Initiator name pro none (some (D.derive_public sR)) none in
+    let hsR0 = initialize_handshake H D NK Responder name pro (some sR) none none in
+    let sy0 : Synced D hsI0 hsR0 =
+          record
+            { ss_eq = refl; role_I = refl; role_R = refl; psk_flag_eq = refl; psk_eq = refl
+            ; sI_pub_ok = refl; sR_pub_ok = refl; eI_pub_ok = refl; eR_pub_ok = refl
+            ; reI_eq = refl; reR_eq = refl }
+    in
+    let m1 =
+          sync_message_I_to_R C H D [ TokE, TokES ] [ [ TokE, TokEE ] ] true false
+            hsI0 hsR0 hsI1 (some eI) pt1 wire1
+            sy0 refl tt refl refl refl refl refl refl refl hw1
+    in
+    ( m1.0
+    , m1.1
+    , λ hw2.
+        let m2 =
+              sync_message_R_to_I C H D [ TokE, TokEE ] [] true false
+                hsI1 m1.0 hsR2 (some eR) pt2 wire2
+                m1.2 m1.3 m1.4 refl m1.5 m1.6 m1.7 m1.8 m1.9 m1.10 hw2
+        in
+        let sp = into_transport_agreement H D m2.0 hsR2 m2.2 m2.5 m2.6 m2.9 m2.10 in
+        (m2.0, sp.0, sp.1, sp.2, sp.3, m2.1, sp.4, sp.5, sp.6, sp.7, sp.8)
+    )
+
+-- 3c. Pattern XX: -> e, <- e, ee, s, es, -> s, se
+pub handshake_agreement_XX :
+    (C : Cipher) (H : Hash) (D : Dh) (protocol_name prologue : Bytes)
+    (sI sR eI eR pt1 pt2 pt3 : Bytes)
+    (hsI1 hsR2 hsI3 : HandshakeState) (wire1 wire2 wire3 : Bytes) →
+    let hsI0 = initialize_handshake H D XX Initiator protocol_name prologue (some sI) none none in
+    let hsR0 = initialize_handshake H D XX Responder protocol_name prologue (some sR) none none in
+    write_message C H D hsI0 (some eI) pt1 ≡ ok (hsI1, wire1) →
+    (hsR1 : HandshakeState)
+    × (read_message C H D hsR0 wire1 ≡ ok (hsR1, pt1))
+    × (write_message C H D hsR1 (some eR) pt2 ≡ ok (hsR2, wire2) →
+        (hsI2 : HandshakeState)
+        × (read_message C H D hsI1 wire2 ≡ ok (hsI2, pt2))
+        × (write_message C H D hsI2 none pt3 ≡ ok (hsI3, wire3) →
+            (hsR3 hsI_fin hsR_fin : HandshakeState) × (tsI tsR : TransportState)
+            × (read_message C H D hsR2 wire3 ≡ ok (hsR3, pt3))
+            × (into_transport H hsI3 ≡ ok (hsI_fin, tsI))
+            × (into_transport H hsR3 ≡ ok (hsR_fin, tsR))
+            × (tsI.tx ≡ tsR.rx)
+            × (tsI.rx ≡ tsR.tx)
+            × (tsI.handshake_hash ≡ tsR.handshake_hash)))
+unfolding initialize_handshake
+handshake_agreement_XX C H D name pro sI sR eI eR pt1 pt2 pt3 hsI1 hsR2 hsI3 wire1 wire2 wire3 hw1 =
+    let hsI0 = initialize_handshake H D XX Initiator name pro (some sI) none none in
+    let hsR0 = initialize_handshake H D XX Responder name pro (some sR) none none in
+    let sy0 : Synced D hsI0 hsR0 =
+          record
+            { ss_eq = refl; role_I = refl; role_R = refl; psk_flag_eq = refl; psk_eq = refl
+            ; sI_pub_ok = refl; sR_pub_ok = refl; eI_pub_ok = refl; eR_pub_ok = refl
+            ; reI_eq = refl; reR_eq = refl }
+    in
+    let m1 =
+          sync_message_I_to_R C H D [ TokE ] [ [ TokE, TokEE, TokS, TokES ], [ TokS, TokSE ] ]
+            false false hsI0 hsR0 hsI1 (some eI) pt1 wire1
+            sy0 tt tt refl refl refl refl refl refl refl hw1
+    in
+    ( m1.0
+    , m1.1
+    , λ hw2.
+        let m2 =
+              sync_message_R_to_I C H D [ TokE, TokEE, TokS, TokES ] [ [ TokS, TokSE ] ]
+                false false hsI1 m1.0 hsR2 (some eR) pt2 wire2
+                m1.2 m1.3 m1.4 refl m1.5 m1.6 m1.7 m1.8 m1.9 m1.10 hw2
+        in
+        ( m2.0
+        , m2.1
+        , λ hw3.
+            let m3 =
+                  sync_message_I_to_R C H D [ TokS, TokSE ] []
+                    true false m2.0 hsR2 hsI3 none pt3 wire3
+                    m2.2 m2.3 m2.4 refl m2.5 m2.6 m2.7 m2.8 m2.9 m2.10 hw3
+            in
+            let sp = into_transport_agreement H D hsI3 m3.0 m3.2 m3.5 m3.6 m3.9 m3.10 in
+            (m3.0, sp.0, sp.1, sp.2, sp.3, m3.1, sp.4, sp.5, sp.6, sp.7, sp.8)
+        )
+    )
+
+-- 3d. Pattern IK: <- s ... -> e, es, s, ss, <- e, ee, se
+pub handshake_agreement_IK :
+    (C : Cipher) (H : Hash) (D : Dh) (protocol_name prologue : Bytes)
+    (sI sR eI eR pt1 pt2 : Bytes)
+    (hsI1 hsR2 : HandshakeState) (wire1 wire2 : Bytes) →
+    let hsI0 = initialize_handshake H D IK Initiator protocol_name prologue (some sI) (some (D.derive_public sR)) none in
+    let hsR0 = initialize_handshake H D IK Responder protocol_name prologue (some sR) none none in
+    write_message C H D hsI0 (some eI) pt1 ≡ ok (hsI1, wire1) →
+    (hsR1 : HandshakeState)
+    × (read_message C H D hsR0 wire1 ≡ ok (hsR1, pt1))
+    × (write_message C H D hsR1 (some eR) pt2 ≡ ok (hsR2, wire2) →
+        (hsI2 hsI_fin hsR_fin : HandshakeState) × (tsI tsR : TransportState)
+        × (read_message C H D hsI1 wire2 ≡ ok (hsI2, pt2))
+        × (into_transport H hsI2 ≡ ok (hsI_fin, tsI))
+        × (into_transport H hsR2 ≡ ok (hsR_fin, tsR))
+        × (tsI.tx ≡ tsR.rx)
+        × (tsI.rx ≡ tsR.tx)
+        × (tsI.handshake_hash ≡ tsR.handshake_hash))
+unfolding initialize_handshake
+handshake_agreement_IK C H D name pro sI sR eI eR pt1 pt2 hsI1 hsR2 wire1 wire2 hw1 =
+    let hsI0 = initialize_handshake H D IK Initiator name pro (some sI) (some (D.derive_public sR)) none in
+    let hsR0 = initialize_handshake H D IK Responder name pro (some sR) none none in
+    let sy0 : Synced D hsI0 hsR0 =
+          record
+            { ss_eq = refl; role_I = refl; role_R = refl; psk_flag_eq = refl; psk_eq = refl
+            ; sI_pub_ok = refl; sR_pub_ok = refl; eI_pub_ok = refl; eR_pub_ok = refl
+            ; reI_eq = refl; reR_eq = refl }
+    in
+    let m1 =
+          sync_message_I_to_R C H D [ TokE, TokES, TokS, TokSS ] [ [ TokE, TokEE, TokSE ] ]
+            true false hsI0 hsR0 hsI1 (some eI) pt1 wire1
+            sy0 refl tt refl refl refl refl refl refl refl hw1
+    in
+    ( m1.0
+    , m1.1
+    , λ hw2.
+        let m2 =
+              sync_message_R_to_I C H D [ TokE, TokEE, TokSE ] []
+                true true hsI1 m1.0 hsR2 (some eR) pt2 wire2
+                m1.2 m1.3 m1.4 refl m1.5 m1.6 m1.7 m1.8 m1.9 m1.10 hw2
+        in
+        let sp = into_transport_agreement H D m2.0 hsR2 m2.2 m2.5 m2.6 m2.9 m2.10 in
+        (m2.0, sp.0, sp.1, sp.2, sp.3, m2.1, sp.4, sp.5, sp.6, sp.7, sp.8)
+    )
+
+-- 3e. Pattern IKpsk2: <- s ... -> e, es, s, ss, <- e, ee, se, psk (with §9.2 PSK e-token MixKey)
+pub handshake_agreement_IKpsk2 :
+    (C : Cipher) (H : Hash) (D : Dh) (protocol_name prologue : Bytes)
+    (sI sR eI eR psk pt1 pt2 : Bytes)
+    (hsI1 hsR2 : HandshakeState) (wire1 wire2 : Bytes) →
+    let hsI0 = initialize_handshake H D IKpsk2 Initiator protocol_name prologue (some sI) (some (D.derive_public sR)) (some psk) in
+    let hsR0 = initialize_handshake H D IKpsk2 Responder protocol_name prologue (some sR) none (some psk) in
+    write_message C H D hsI0 (some eI) pt1 ≡ ok (hsI1, wire1) →
+    (hsR1 : HandshakeState)
+    × (read_message C H D hsR0 wire1 ≡ ok (hsR1, pt1))
+    × (write_message C H D hsR1 (some eR) pt2 ≡ ok (hsR2, wire2) →
+        (hsI2 hsI_fin hsR_fin : HandshakeState) × (tsI tsR : TransportState)
+        × (read_message C H D hsI1 wire2 ≡ ok (hsI2, pt2))
+        × (into_transport H hsI2 ≡ ok (hsI_fin, tsI))
+        × (into_transport H hsR2 ≡ ok (hsR_fin, tsR))
+        × (tsI.tx ≡ tsR.rx)
+        × (tsI.rx ≡ tsR.tx)
+        × (tsI.handshake_hash ≡ tsR.handshake_hash))
+unfolding initialize_handshake
+handshake_agreement_IKpsk2 C H D name pro sI sR eI eR psk pt1 pt2 hsI1 hsR2 wire1 wire2 hw1 =
+    let hsI0 = initialize_handshake H D IKpsk2 Initiator name pro (some sI) (some (D.derive_public sR)) (some psk) in
+    let hsR0 = initialize_handshake H D IKpsk2 Responder name pro (some sR) none (some psk) in
+    let sy0 : Synced D hsI0 hsR0 =
+          record
+            { ss_eq = refl; role_I = refl; role_R = refl; psk_flag_eq = refl; psk_eq = refl
+            ; sI_pub_ok = refl; sR_pub_ok = refl; eI_pub_ok = refl; eR_pub_ok = refl
+            ; reI_eq = refl; reR_eq = refl }
+    in
+    let m1 =
+          sync_message_I_to_R C H D [ TokE, TokES, TokS, TokSS ] [ [ TokE, TokEE, TokSE, TokPSK ] ]
+            true false hsI0 hsR0 hsI1 (some eI) pt1 wire1
+            sy0 refl tt refl refl refl refl refl refl refl hw1
+    in
+    ( m1.0
+    , m1.1
+    , λ hw2.
+        let m2 =
+              sync_message_R_to_I C H D [ TokE, TokEE, TokSE, TokPSK ] []
+                true true hsI1 m1.0 hsR2 (some eR) pt2 wire2
+                m1.2 m1.3 m1.4 refl m1.5 m1.6 m1.7 m1.8 m1.9 m1.10 hw2
+        in
+        let sp = into_transport_agreement H D m2.0 hsR2 m2.2 m2.5 m2.6 m2.9 m2.10 in
+        (m2.0, sp.0, sp.1, sp.2, sp.3, m2.1, sp.4, sp.5, sp.6, sp.7, sp.8)
+    )
+
+-- ============================================================================
+-- Theorem 4: Transport Round-Trip Theorem (Both Directions & Post-Handshake)
+-- ============================================================================
+
+pub transport_round_trip_I_to_R :
+    (C : Cipher) (tsI tsR tsI' : TransportState) (pt ct : Bytes) →
+    tsI.tx ≡ tsR.rx →
+    transport_write C tsI pt ≡ ok (tsI', ct) →
+    (tsR' : TransportState)
+    × (transport_read C tsR ct ≡ ok (tsR', pt))
+    × (tsI'.tx ≡ tsR'.rx)
+    × (tsI'.rx ≡ tsI.rx)
+    × (tsR'.tx ≡ tsR.tx)
+unfolding transport_write transport_read
+transport_round_trip_I_to_R C tsI tsR tsI' pt ct hsync hw =
+    go (encrypt_with_ad C tsI.tx [] pt) refl hw
+  where
+    go :
+        (r : Result (CipherState × Bytes) (CipherState × NoiseError)) →
+        encrypt_with_ad C tsI.tx [] pt ≡ r →
+        Path (Result (TransportState × Bytes) (TransportState × NoiseError))
+          (elim r [ err p ↦ err (tsI, p.1) | ok p ↦ ok (record tsI { tx = p.0 }, p.1) ])
+          (ok (tsI', ct)) →
+        (tsR' : TransportState)
+        × Path (Result (TransportState × Bytes) (TransportState × NoiseError))
+            (elim (decrypt_with_ad C tsR.rx [] ct)
+              [ err p ↦ err (tsR, p.1) | ok p ↦ ok (record tsR { rx = p.0 }, p.1) ])
+            (ok (tsR', pt))
+        × (tsI'.tx ≡ tsR'.rx)
+        × (tsI'.rx ≡ tsI.rx)
+        × (tsR'.tx ≡ tsR.tx)
+    go (err p) hr h1 = absurd (cc h1)
+    go (ok p) hr h1 =
+        let tsI'_eq : tsI' ≡ record tsI { tx = p.0 } = grind_qf in
+        let ct_eq : ct ≡ p.1 = grind_qf in
+        let hdec : decrypt_with_ad C tsR.rx [] p.1 ≡ ok (p.0, pt) =
+              rw (← hsync) (cipher_state_round_trip C tsI.tx p.0 [] pt p.1 hr)
+        in
+        let tsR' : TransportState = record tsR { rx = p.0 } in
+        ( tsR'
+        , rw (ct_eq, hdec) refl
+        , rw tsI'_eq refl
+        , rw tsI'_eq refl
+        , refl
+        )
+
+pub transport_round_trip_R_to_I :
+    (C : Cipher) (tsI tsR tsR' : TransportState) (pt ct : Bytes) →
+    tsR.tx ≡ tsI.rx →
+    transport_write C tsR pt ≡ ok (tsR', ct) →
+    (tsI' : TransportState)
+    × (transport_read C tsI ct ≡ ok (tsI', pt))
+    × (tsR'.tx ≡ tsI'.rx)
+    × (tsR'.rx ≡ tsR.rx)
+    × (tsI'.tx ≡ tsI.tx)
+transport_round_trip_R_to_I C tsI tsR tsR' pt ct hsync hw =
+    transport_round_trip_I_to_R C tsR tsI tsR' pt ct hsync hw
+
+-- Directly after handshake completion (`split`), any valid plaintext (`len <= 65519`)
+-- encrypts and decrypts cleanly in BOTH directions (I -> R and R -> I).
+pub transport_round_trip_after_handshake :
+    (C : Cipher) (H : Hash) (ss : SymmetricState) (ptI ptR : Bytes) →
+    length ptI ≤ MAX_TRANSPORT_PLAINTEXT_LEN →
+    length ptR ≤ MAX_TRANSPORT_PLAINTEXT_LEN →
+    let sp = split H ss in
+    let tsI : TransportState = record { tx = sp.0; rx = sp.1; handshake_hash = sp.2 } in
+    let tsR : TransportState = record { tx = sp.1; rx = sp.0; handshake_hash = sp.2 } in
+    (tsI1 tsR1 tsR2 tsI2 : TransportState) × (ctI ctR : Bytes)
+    × (transport_write C tsI ptI ≡ ok (tsI1, ctI))
+    × (transport_read C tsR ctI ≡ ok (tsR1, ptI))
+    × (tsI1.tx ≡ tsR1.rx)
+    × (transport_write C tsR ptR ≡ ok (tsR2, ctR))
+    × (transport_read C tsI ctR ≡ ok (tsI2, ptR))
+    × (tsR2.tx ≡ tsI2.rx)
+unfolding split transport_write transport_read
+transport_round_trip_after_handshake C H ss ptI ptR hlenI hlenR =
+    let out = H.hkdf2 ss.ck [] in
+    let k1 : Bytes = out.0 in
+    let k2 : Bytes = out.1 in
+    let c1 : CipherState = record { k = some k1; n = 0 } in
+    let c2 : CipherState = record { k = some k2; n = 0 } in
+    let c1' : CipherState = record { k = some k1; n = 0 + 1 } in
+    let c2' : CipherState = record { k = some k2; n = 0 + 1 } in
+    let ctI : Bytes = C.encrypt k1 0 [] ptI in
+    let ctR : Bytes = C.encrypt k2 0 [] ptR in
+    let tsI : TransportState = record { tx = c1; rx = c2; handshake_hash = ss.h } in
+    let tsR : TransportState = record { tx = c2; rx = c1; handshake_hash = ss.h } in
+    let tsI1 : TransportState = record tsI { tx = c1' } in
+    let tsR1 : TransportState = record tsR { rx = c1' } in
+    let tsR2 : TransportState = record tsR { tx = c2' } in
+    let tsI2 : TransportState = record tsI { rx = c2' } in
+    let encI : encrypt_with_ad C c1 [] ptI ≡ ok (c1', ctI) =
+          cipher_state_encrypt_keyed C k1 [] ptI 0 omega hlenI
+    in
+    let decI : decrypt_with_ad C c1 [] ctI ≡ ok (c1', ptI) =
+          cipher_state_round_trip_keyed C k1 [] ptI 0 omega hlenI
+    in
+    let encR : encrypt_with_ad C c2 [] ptR ≡ ok (c2', ctR) =
+          cipher_state_encrypt_keyed C k2 [] ptR 0 omega hlenR
+    in
+    let decR : decrypt_with_ad C c2 [] ctR ≡ ok (c2', ptR) =
+          cipher_state_round_trip_keyed C k2 [] ptR 0 omega hlenR
+    in
+    ( tsI1, tsR1, tsR2, tsI2, ctI, ctR
+    , rw encI refl
+    , rw decI refl
+    , refl
+    , rw encR refl
+    , rw decR refl
+    , refl
+    )

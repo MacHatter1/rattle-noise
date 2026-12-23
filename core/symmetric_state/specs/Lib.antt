@@ -1,0 +1,27 @@
+-- Copyright 2026 rattle-noise contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use
+    List, [], cond, length, ltb, ℕ, ◌++◌
+from Rattle.traits.specs use pad_zeros, spec_hkdf2, spec_hkdf3
+
+-- Noise §5.2 InitializeSymmetric `h` computation:
+-- `len <= 32` -> right-pad with zeros to 32 bytes; `len > 32` -> `H::hash(name)`.
+abbrev pub spec_init_h : (List ℕ → List ℕ) → List ℕ → List ℕ
+spec_init_h hash_fn name =
+  cond (ltb 32 (length name)) (hash_fn name) (pad_zeros 32 name)
+
+-- Noise §5.2 MixKey output `(ck', temp_k)`.
+abbrev pub spec_mix_key : (List ℕ → List ℕ) → List ℕ → List ℕ → List ℕ × List ℕ
+spec_mix_key hash_fn ck ikm = spec_hkdf2 hash_fn ck ikm
+
+-- Noise §5.2 / §9 MixKeyAndHash output `(ck', h', temp_k)`.
+abbrev pub spec_mix_key_and_hash :
+    (List ℕ → List ℕ) → List ℕ → List ℕ → List ℕ → List ℕ × List ℕ × List ℕ
+spec_mix_key_and_hash hash_fn ck h ikm =
+  let out = spec_hkdf3 hash_fn ck ikm in
+  (out.0, hash_fn (h ++ out.1), out.2)
+
+-- Noise §5.2 Split output `(temp_k1, temp_k2)`.
+abbrev pub spec_split : (List ℕ → List ℕ) → List ℕ → List ℕ × List ℕ
+spec_split hash_fn ck = spec_hkdf2 hash_fn ck []

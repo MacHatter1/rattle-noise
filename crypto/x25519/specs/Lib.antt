@@ -1,0 +1,151 @@
+-- Copyright 2026 rattle-noise contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mathematical specification for RFC 7748 X25519 over GF(2^255 - 19).
+-- Self-contained pure AnTT specification (verifiable with `toolchain/antt.sh`).
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from native.List use get_or, length, replicate, set
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+-- ---- Field GF(2^255 - 19)
+
+abbrev pub field_p : ℕ
+field_p = 2 ^ 255 - 19
+
+abbrev pub a24 : ℕ
+a24 = 121665
+
+abbrev pub fe_add : ℕ → ℕ → ℕ
+fe_add a b = (a + b) % field_p
+
+abbrev pub fe_sub : ℕ → ℕ → ℕ
+fe_sub a b = (a + field_p - (b % field_p)) % field_p
+
+abbrev pub fe_mul : ℕ → ℕ → ℕ
+fe_mul a b = (a * b) % field_p
+
+abbrev pub fe_sq : ℕ → ℕ
+fe_sq a = fe_mul a a
+
+-- Binary exponentiation `base ^ exp mod p` (structural on fuel `bits`).
+abbrev pub fe_pow_bits : ℕ → ℕ → ℕ → ℕ
+fe_pow_bits zero _ _ = 1
+fe_pow_bits (suc bits) base exp =
+  let half = fe_pow_bits bits base (exp / 2) in
+  let sq = fe_sq half in
+  cond (eqb (exp % 2) 1) (fe_mul sq base) sq
+
+abbrev pub fe_inv : ℕ → ℕ
+fe_inv z = fe_pow_bits 255 z (field_p - 2)
+
+-- ---- Byte decoding / encoding & RFC 7748 clamping
+
+abbrev pub le_bytes_to_nat : List ℕ → ℕ
+le_bytes_to_nat [] = 0
+le_bytes_to_nat (b ∷ bs) = b + 256 * le_bytes_to_nat bs
+
+abbrev pub nat_to_le_bytes : ℕ → ℕ → List ℕ
+nat_to_le_bytes zero _ = []
+nat_to_le_bytes (suc k) n = (n % 256) ∷ nat_to_le_bytes k (n / 256)
+
+abbrev pub clamp_scalar : List ℕ → List ℕ
+clamp_scalar k =
+  let b0 = bit_and (get_or k 0 0) 248 in
+  let b31 = bit_or (bit_and (get_or k 31 0) 127) 64 in
+  set (set k 0 b0) 31 b31
+
+abbrev pub decode_u_coord : List ℕ → ℕ
+decode_u_coord u =
+  let u' = set u 31 (bit_and (get_or u 31 0) 127) in
+  le_bytes_to_nat u' % field_p
+
+abbrev pub basepoint : List ℕ
+basepoint = 9 ∷ replicate 31 0
+
+-- ---- Constant-time all-zero check
+
+abbrev pub or_fold_32 : ℕ → List ℕ → ℕ → ℕ
+or_fold_32 zero _ acc = acc
+or_fold_32 (suc k) bs acc = or_fold_32 k bs (bit_or acc (get_or bs k 0))
+
+abbrev pub ct_is_zero_32 : List ℕ → Bool
+ct_is_zero_32 bs = eqb (or_fold_32 32 bs 0) 0
+
+-- ---- RFC 7748 §5 Montgomery Ladder
+
+abbrev pub cswap_pair : ℕ → ℕ → ℕ → ℕ × ℕ
+cswap_pair sw a b = cond (eqb sw 1) (b, a) (a, b)
+
+abbrev pub ladder_step : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ × ℕ × ℕ × ℕ
+ladder_step x1 k_t x2 z2 x3 z3 swap =
+  let sw1 = bit_xor swap k_t in
+  let px = cswap_pair sw1 x2 x3 in
+  let pz = cswap_pair sw1 z2 z3 in
+  let x2' = px.0 in
+  let x3' = px.1 in
+  let z2' = pz.0 in
+  let z3' = pz.1 in
+  let a = fe_add x2' z2' in
+  let aa = fe_sq a in
+  let b = fe_sub x2' z2' in
+  let bb = fe_sq b in
+  let e = fe_sub aa bb in
+  let c = fe_add x3' z3' in
+  let d = fe_sub x3' z3' in
+  let da = fe_mul d a in
+  let cb = fe_mul c b in
+  let nx3 = fe_sq (fe_add da cb) in
+  let nz3 = fe_mul x1 (fe_sq (fe_sub da cb)) in
+  let nx2 = fe_mul aa bb in
+  let nz2 = fe_mul e (fe_add aa (fe_mul a24 e)) in
+  (nx2, nz2, nx3, nz3, k_t)
+
+abbrev pub ladder_loop : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+ladder_loop zero _ _ x2 z2 x3 z3 swap =
+  let px = cswap_pair swap x2 x3 in
+  let pz = cswap_pair swap z2 z3 in
+  (px.0, pz.0)
+ladder_loop (suc t) x1 k x2 z2 x3 z3 swap =
+  let k_t = (k / 2 ^ t) % 2 in
+  let st = ladder_step x1 k_t x2 z2 x3 z3 swap in
+  ladder_loop t x1 k st.0 st.1 st.2 st.3 st.4
+
+abbrev pub x25519 : List ℕ → List ℕ → List ℕ
+x25519 scalar u_coord =
+  let k = le_bytes_to_nat (clamp_scalar scalar) in
+  let x1 = decode_u_coord u_coord in
+  let res = ladder_loop 255 x1 k 1 0 x1 1 0 in
+  nat_to_le_bytes 32 (fe_mul res.0 (fe_inv res.1))
+
+abbrev pub derive_public : List ℕ → List ℕ
+derive_public priv = x25519 priv basepoint
+
+-- ---- Verified Structural & Algebraic Lemmas
+
+-- X25519 output always has length 32 bytes.
+pub nat_to_le_bytes_len : (k n : ℕ) → length (nat_to_le_bytes k n) ≡ k
+nat_to_le_bytes_len zero _ = refl
+nat_to_le_bytes_len (suc k) n = ap suc (nat_to_le_bytes_len k (n / 256))
+
+pub x25519_len : (s u : List ℕ) → length (x25519 s u) ≡ 32
+x25519_len s u =
+  let k = le_bytes_to_nat (clamp_scalar s) in
+  let x1 = decode_u_coord u in
+  let res = ladder_loop 255 x1 k 1 0 x1 1 0 in
+  nat_to_le_bytes_len 32 (fe_mul res.0 (fe_inv res.1))
+
+-- All-zero 32-byte array is detected by `ct_is_zero_32`.
+pub ct_is_zero_32_zeros : ct_is_zero_32 (replicate 32 0) ≡ true
+unfolding replicate
+ct_is_zero_32_zeros = refl
+
+-- Field addition and multiplication are commutative mod p.
+pub fe_add_comm : (a b : ℕ) → fe_add a b ≡ fe_add b a
+fe_add_comm a b = ap (λ x. x % field_p) omega
+
+pub fe_mul_comm : (a b : ℕ) → fe_mul a b ≡ fe_mul b a
+fe_mul_comm a b = grind

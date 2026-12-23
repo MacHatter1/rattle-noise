@@ -1,0 +1,535 @@
+// Copyright 2026 rattle-noise contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle RFC 8439 ChaCha20-Poly1305 AEAD and Noise §12.2 REKEY.
+//!
+//! Strictly constant-time control flow (no secret-dependent branches or
+//! table lookups), heap-free, zero `extern "C"`, and `#[total]`.
+
+#![targets("x86_64-linux")]
+
+pub const KEYLEN: usize = 32;
+pub const NONCELEN: usize = 12;
+pub const TAGLEN: usize = 16;
+pub const MAX_MESSAGE_LEN: usize = 65535;
+pub const MAX_TRANSPORT_PLAINTEXT_LEN: usize = 65519;
+pub const MAX_NONCE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Errors returned by ChaCha20-Poly1305 AEAD operations.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum AeadError {
+    MessageTooLong,
+    MessageTooShort,
+    BufferTooSmall,
+    AuthFailed,
+}
+
+/// Construct the 12-byte Noise nonce (§12.2): 4 zero bytes followed by
+/// little-endian 64-bit nonce `n`.
+#[total]
+pub fn noise_nonce(n: u64) -> [u8; 12]
+    ensures { result ≡ specs.noise_nonce n }
+{
+    let le = n.to_le_bytes();
+    [
+        0, 0, 0, 0,
+        le[0], le[1], le[2], le[3],
+        le[4], le[5], le[6], le[7],
+    ]
+}
+
+/// Constant-time 16-byte tag equality check.
+/// Always examines all 16 bytes without early exit.
+#[total]
+pub fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool
+    ensures { result ≡ specs.ct_eq_16 a.now b.now }
+{
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    while i < 16 {
+        diff = diff | (a[i] ^ b[i]);
+        i += 1;
+    }
+    diff == 0
+}
+
+/// Zeroize `out[0..len]` in place (used to prevent leaking unauthenticated
+/// plaintext on AEAD tag verification failure).
+#[total]
+fn zeroize_prefix(out: &mut [u8], len: usize)
+    requires { len ≤ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    let mut i: usize = 0;
+    while i < len {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+/// Load a little-endian `u32` from `src[offset..offset + 4]`.
+#[total]
+fn load_le_u32(src: &[u8], offset: usize) -> u32
+    requires { offset + 4 ≤ length src.now }
+    ensures { result ≡ specs.load_le_u32 src.now offset }
+{
+    u32::from_le_bytes([
+        src[offset],
+        src[offset + 1],
+        src[offset + 2],
+        src[offset + 3],
+    ])
+}
+
+/// RFC 8439 §2.1 ChaCha20 quarter round on state indices `(a, b, c, d)`.
+#[total]
+fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize)
+    requires { (a < 16) × (b < 16) × (c < 16) × (d < 16) }
+    ensures { length state.new ≡ 16 }
+{
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] = (state[d] ^ state[a]).rotate_left(16);
+
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_left(12);
+
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] = (state[d] ^ state[a]).rotate_left(8);
+
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_left(7);
+}
+
+/// RFC 8439 §2.3 ChaCha20 block function (20 rounds = 10 double rounds).
+#[total]
+pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64]
+    ensures { result ≡ specs.chacha20_block key.now counter nonce.now }
+{
+    let initial: [u32; 16] = [
+        0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574,
+        load_le_u32(key, 0),
+        load_le_u32(key, 4),
+        load_le_u32(key, 8),
+        load_le_u32(key, 12),
+        load_le_u32(key, 16),
+        load_le_u32(key, 20),
+        load_le_u32(key, 24),
+        load_le_u32(key, 28),
+        counter,
+        load_le_u32(nonce, 0),
+        load_le_u32(nonce, 4),
+        load_le_u32(nonce, 8),
+    ];
+
+    let mut working = initial;
+    let mut round: usize = 0;
+    while round < 10 {
+        // Column rounds
+        quarter_round(&mut working, 0, 4, 8, 12);
+        quarter_round(&mut working, 1, 5, 9, 13);
+        quarter_round(&mut working, 2, 6, 10, 14);
+        quarter_round(&mut working, 3, 7, 11, 15);
+        // Diagonal rounds
+        quarter_round(&mut working, 0, 5, 10, 15);
+        quarter_round(&mut working, 1, 6, 11, 12);
+        quarter_round(&mut working, 2, 7, 8, 13);
+        quarter_round(&mut working, 3, 4, 9, 14);
+        round += 1;
+    }
+
+    let mut out = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 16 {
+        let word = working[i].wrapping_add(initial[i]).to_le_bytes();
+        let base = i * 4;
+        out[base] = word[0];
+        out[base + 1] = word[1];
+        out[base + 2] = word[2];
+        out[base + 3] = word[3];
+        i += 1;
+    }
+    out
+}
+
+/// RFC 8439 §2.4 ChaCha20 XOR keystream over `input` into `out[0..input.len()]`.
+#[total]
+pub fn chacha20_xor(
+    key: &[u8; 32],
+    initial_counter: u32,
+    nonce: &[u8; 12],
+    input: &[u8],
+    out: &mut [u8],
+)
+    requires {
+        (length input.now ≤ 65535)
+        × (length input.now ≤ length out.old)
+        × (initial_counter + 1024 < 4294967296)
+    }
+    ensures {
+        (length out.new ≡ length out.old)
+        × (take (length input.now) out.new ≡ specs.chacha20_xor key.now initial_counter nonce.now input.now)
+    }
+{
+    let len = input.len();
+    let mut offset: usize = 0;
+    let mut counter: u32 = initial_counter;
+    while offset < len {
+        let block = chacha20_block(key, counter, nonce);
+        let rem = len - offset;
+        let chunk = if rem < 64 { rem } else { 64 };
+        let mut j: usize = 0;
+        while j < chunk {
+            out[offset + j] = input[offset + j] ^ block[j];
+            j += 1;
+        }
+        offset += chunk;
+        counter = counter.wrapping_add(1);
+    }
+}
+
+/// Poly1305 accumulator over GF(2^130 - 5) using five 26-bit limbs (`u64`).
+/// All arithmetic is strictly constant-time and overflow-free in `u64`.
+#[derive(Copy, Clone)]
+struct Poly1305State {
+    r: [u64; 5],
+    s5: [u64; 4], // 5 * r[1..5]
+    h: [u64; 5],
+    pad: [u32; 4],
+}
+
+impl Poly1305State {
+    /// Initialize Poly1305 state from a 32-byte one-time key `otk = r || s`.
+    /// Clamps `r` per RFC 8439 §2.5.
+    #[total]
+    fn new(otk: &[u8; 32]) -> Self {
+        let t0 = load_le_u32(otk, 0) as u64;
+        let t1 = load_le_u32(otk, 4) as u64;
+        let t2 = load_le_u32(otk, 8) as u64;
+        let t3 = load_le_u32(otk, 12) as u64;
+
+        // Clamp r with 0x0ffffffc_0ffffffc_0ffffffc_0fffffff across 5 x 26-bit limbs.
+        let r0 = t0 & 0x03ff_ffff;
+        let r1 = ((t0 >> 26) | (t1 << 6)) & 0x03ff_ff03;
+        let r2 = ((t1 >> 20) | (t2 << 12)) & 0x03ff_c0ff;
+        let r3 = ((t2 >> 14) | (t3 << 18)) & 0x03f0_3fff;
+        let r4 = (t3 >> 8) & 0x000f_ffff;
+
+        Poly1305State {
+            r: [r0, r1, r2, r3, r4],
+            s5: [r1 * 5, r2 * 5, r3 * 5, r4 * 5],
+            h: [0, 0, 0, 0, 0],
+            pad: [
+                load_le_u32(otk, 16),
+                load_le_u32(otk, 20),
+                load_le_u32(otk, 24),
+                load_le_u32(otk, 28),
+            ],
+        }
+    }
+
+    /// Absorb one 16-byte Poly1305 block (`hibits = 1 << 24` for full blocks, `0` if pre-padded).
+    #[total]
+    fn absorb_block(&mut self, block: &[u8; 16], hibit: u64) {
+        let t0 = load_le_u32(block, 0) as u64;
+        let t1 = load_le_u32(block, 4) as u64;
+        let t2 = load_le_u32(block, 8) as u64;
+        let t3 = load_le_u32(block, 12) as u64;
+
+        let h0 = self.h[0] + (t0 & 0x03ff_ffff);
+        let h1 = self.h[1] + (((t0 >> 26) | (t1 << 6)) & 0x03ff_ffff);
+        let h2 = self.h[2] + (((t1 >> 20) | (t2 << 12)) & 0x03ff_ffff);
+        let h3 = self.h[3] + (((t2 >> 14) | (t3 << 18)) & 0x03ff_ffff);
+        let h4 = self.h[4] + (t3 >> 8) + hibit;
+
+        let r0 = self.r[0];
+        let r1 = self.r[1];
+        let r2 = self.r[2];
+        let r3 = self.r[3];
+        let r4 = self.r[4];
+
+        let s1 = self.s5[0];
+        let s2 = self.s5[1];
+        let s3 = self.s5[2];
+        let s4 = self.s5[3];
+
+        // h = (h * r) mod (2^130 - 5), using 2^130 ≡ 5 (mod p)
+        let mut d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+
+        // Partial carry propagation
+        let mut c = d0 >> 26;
+        d0 = d0 & 0x03ff_ffff;
+        d1 += c;
+
+        c = d1 >> 26;
+        d1 = d1 & 0x03ff_ffff;
+        d2 += c;
+
+        c = d2 >> 26;
+        d2 = d2 & 0x03ff_ffff;
+        d3 += c;
+
+        c = d3 >> 26;
+        d3 = d3 & 0x03ff_ffff;
+        d4 += c;
+
+        c = d4 >> 26;
+        d4 = d4 & 0x03ff_ffff;
+        d0 += c * 5;
+
+        c = d0 >> 26;
+        d0 = d0 & 0x03ff_ffff;
+        d1 += c;
+
+        self.h = [d0, d1, d2, d3, d4];
+    }
+
+    /// Absorb a slice padded with zero bytes to a multiple of 16 bytes (RFC 8439 §2.8).
+    #[total]
+    fn absorb_padded16(&mut self, input: &[u8]) {
+        let len = input.len();
+        let mut offset: usize = 0;
+        while offset < len {
+            let mut block = [0u8; 16];
+            let rem = len - offset;
+            let chunk = if rem < 16 { rem } else { 16 };
+            let mut j: usize = 0;
+            while j < chunk {
+                block[j] = input[offset + j];
+                j += 1;
+            }
+            // In RFC 8439 §2.8 AEAD MAC construction, input || pad16(input) is always
+            // a multiple of 16 bytes, so every block is a full 16-byte block with hibit = 1 << 24.
+            self.absorb_block(&block, 1 << 24);
+            offset += chunk;
+        }
+    }
+
+    /// Finalize Poly1305: full carry, branchless conditional subtraction of
+    /// `p = 2^130 - 5`, add `s` mod 2^128, serialize 16-byte little-endian tag.
+    #[total]
+    fn finalize(self) -> [u8; 16] {
+        let mut h0 = self.h[0];
+        let mut h1 = self.h[1];
+        let mut h2 = self.h[2];
+        let mut h3 = self.h[3];
+        let mut h4 = self.h[4];
+
+        // Full carry chain
+        let mut c = h1 >> 26;
+        h1 = h1 & 0x03ff_ffff;
+        h2 += c;
+
+        c = h2 >> 26;
+        h2 = h2 & 0x03ff_ffff;
+        h3 += c;
+
+        c = h3 >> 26;
+        h3 = h3 & 0x03ff_ffff;
+        h4 += c;
+
+        c = h4 >> 26;
+        h4 = h4 & 0x03ff_ffff;
+        h0 += c * 5;
+
+        c = h0 >> 26;
+        h0 = h0 & 0x03ff_ffff;
+        h1 += c;
+
+        // Compute g = h + 5 - 2^130 = h - p
+        let mut g0 = h0 + 5;
+        c = g0 >> 26;
+        g0 = g0 & 0x03ff_ffff;
+
+        let mut g1 = h1 + c;
+        c = g1 >> 26;
+        g1 = g1 & 0x03ff_ffff;
+
+        let mut g2 = h2 + c;
+        c = g2 >> 26;
+        g2 = g2 & 0x03ff_ffff;
+
+        let mut g3 = h3 + c;
+        c = g3 >> 26;
+        g3 = g3 & 0x03ff_ffff;
+
+        let g4 = h4.wrapping_add(c).wrapping_sub(1 << 26);
+
+        // Constant-time select: if h >= p then g4's bit 63 is 0, else 1.
+        // mask = 0xFFFF_FFFF_FFFF_FFFF if h < p, else 0.
+        let underflow = g4 >> 63; // 1 if h < p, 0 if h >= p
+        let mask_h = (0u64).wrapping_sub(underflow);
+        let mask_g = !mask_h;
+
+        h0 = (h0 & mask_h) | (g0 & mask_g);
+        h1 = (h1 & mask_h) | (g1 & mask_g);
+        h2 = (h2 & mask_h) | (g2 & mask_g);
+        h3 = (h3 & mask_h) | (g3 & mask_g);
+        h4 = (h4 & mask_h) | (g4 & mask_g);
+
+        // Repack 5 x 26-bit limbs into 4 x 32-bit words
+        let f0 = ((h0) | (h1 << 26)) & 0xFFFF_FFFF;
+        let f1 = ((h1 >> 6) | (h2 << 20)) & 0xFFFF_FFFF;
+        let f2 = ((h2 >> 12) | (h3 << 14)) & 0xFFFF_FFFF;
+        let f3 = ((h3 >> 18) | (h4 << 8)) & 0xFFFF_FFFF;
+
+        // Add pad = s (mod 2^128)
+        let s0 = f0 + (self.pad[0] as u64);
+        let s1 = f1 + (self.pad[1] as u64) + (s0 >> 32);
+        let s2 = f2 + (self.pad[2] as u64) + (s1 >> 32);
+        let s3 = f3 + (self.pad[3] as u64) + (s2 >> 32);
+
+        let w0 = (s0 as u32).to_le_bytes();
+        let w1 = (s1 as u32).to_le_bytes();
+        let w2 = (s2 as u32).to_le_bytes();
+        let w3 = (s3 as u32).to_le_bytes();
+
+        [
+            w0[0], w0[1], w0[2], w0[3],
+            w1[0], w1[1], w1[2], w1[3],
+            w2[0], w2[1], w2[2], w2[3],
+            w3[0], w3[1], w3[2], w3[3],
+        ]
+    }
+}
+
+/// RFC 8439 §2.8 AEAD Poly1305 MAC over `ad || pad16(ad) || ct || pad16(ct) || le64(|ad|) || le64(|ct|)`.
+#[total]
+pub fn poly1305_aead_mac(otk: &[u8; 32], ad: &[u8], ciphertext: &[u8]) -> [u8; 16]
+    ensures { result ≡ specs.poly1305_aead_mac otk.now ad.now ciphertext.now }
+{
+    let mut st = Poly1305State::new(otk);
+    st.absorb_padded16(ad);
+    st.absorb_padded16(ciphertext);
+
+    let ad_le = (ad.len() as u64).to_le_bytes();
+    let ct_le = (ciphertext.len() as u64).to_le_bytes();
+    let len_block: [u8; 16] = [
+        ad_le[0], ad_le[1], ad_le[2], ad_le[3],
+        ad_le[4], ad_le[5], ad_le[6], ad_le[7],
+        ct_le[0], ct_le[1], ct_le[2], ct_le[3],
+        ct_le[4], ct_le[5], ct_le[6], ct_le[7],
+    ];
+    st.absorb_block(&len_block, 1 << 24);
+    st.finalize()
+}
+
+/// Derive the 32-byte Poly1305 one-time key from `(key, nonce12)` using counter 0.
+#[total]
+fn poly1305_key_gen(key: &[u8; 32], nonce12: &[u8; 12]) -> [u8; 32] {
+    let block0 = chacha20_block(key, 0, nonce12);
+    let mut otk = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        otk[i] = block0[i];
+        i += 1;
+    }
+    otk
+}
+
+/// RFC 8439 §2.8 + Noise §12.2 AEAD encryption.
+/// Writes `plaintext.len() + 16` bytes (`ciphertext || tag`) into `out`.
+#[total]
+pub fn encrypt(
+    key: &[u8; 32],
+    nonce: u64,
+    ad: &[u8],
+    plaintext: &[u8],
+    out: &mut [u8],
+) -> Result<usize, AeadError>
+    ensures {
+        (length out.new ≡ length out.old)
+        × ((n : ℕ) → result ≡ Ok n →
+            (n ≡ length plaintext.now + 16)
+            × (take n out.new ≡ specs.aead_encrypt key.now nonce ad.now plaintext.now))
+    }
+{
+    let pt_len = plaintext.len();
+    if pt_len > MAX_TRANSPORT_PLAINTEXT_LEN {
+        return Err(AeadError::MessageTooLong);
+    }
+    let total_len = pt_len + TAGLEN;
+    if out.len() < total_len {
+        return Err(AeadError::BufferTooSmall);
+    }
+
+    let nonce12 = noise_nonce(nonce);
+    let otk = poly1305_key_gen(key, &nonce12);
+    chacha20_xor(key, 1, &nonce12, plaintext, out);
+    let tag = poly1305_aead_mac(&otk, ad, &out[..pt_len]);
+
+    let mut i: usize = 0;
+    while i < TAGLEN {
+        out[pt_len + i] = tag[i];
+        i += 1;
+    }
+    Ok(total_len)
+}
+
+/// RFC 8439 §2.8 + Noise §12.2 AEAD decryption with constant-time tag check.
+/// On authentication failure, zeroes `out[..ct_len - 16]` and returns `Err(AeadError::AuthFailed)`.
+#[total]
+pub fn decrypt(
+    key: &[u8; 32],
+    nonce: u64,
+    ad: &[u8],
+    ciphertext: &[u8],
+    out: &mut [u8],
+) -> Result<usize, AeadError>
+    ensures {
+        (length out.new ≡ length out.old)
+        × ((n : ℕ) → result ≡ Ok n →
+            (n + 16 ≡ length ciphertext.now)
+            × (take n out.new ≡ specs.chacha20_xor key.now 1 (specs.noise_nonce nonce) (take n ciphertext.now)))
+    }
+{
+    let ct_len = ciphertext.len();
+    if ct_len < TAGLEN {
+        return Err(AeadError::MessageTooShort);
+    }
+    if ct_len > MAX_MESSAGE_LEN {
+        return Err(AeadError::MessageTooLong);
+    }
+    let pt_len = ct_len - TAGLEN;
+    if out.len() < pt_len {
+        return Err(AeadError::BufferTooSmall);
+    }
+
+    let nonce12 = noise_nonce(nonce);
+    let otk = poly1305_key_gen(key, &nonce12);
+    let expected_tag = poly1305_aead_mac(&otk, ad, &ciphertext[..pt_len]);
+
+    let mut provided_tag = [0u8; 16];
+    let mut i: usize = 0;
+    while i < TAGLEN {
+        provided_tag[i] = ciphertext[pt_len + i];
+        i += 1;
+    }
+
+    if !ct_eq_16(&expected_tag, &provided_tag) {
+        zeroize_prefix(out, pt_len);
+        return Err(AeadError::AuthFailed);
+    }
+
+    chacha20_xor(key, 1, &nonce12, &ciphertext[..pt_len], out);
+    Ok(pt_len)
+}
+
+/// Noise §4.1 REKEY(k): first 32 bytes of `encrypt(k, MAX_NONCE, &[], &[0u8; 32])`.
+#[total]
+pub fn rekey(key: &[u8; 32]) -> [u8; 32]
+    ensures { result ≡ specs.rekey key.now }
+{
+    let nonce12 = noise_nonce(MAX_NONCE);
+    let block1 = chacha20_block(key, 1, &nonce12);
+    let mut new_key = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        new_key[i] = block1[i];
+        i += 1;
+    }
+    new_key
+}

@@ -1,0 +1,225 @@
+// Copyright 2026 rattle-noise contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Noise Rev. 34 handshake patterns (`NN`, `NK`, `XX`, `IK`, `IKpsk2`),
+//! token schedules, role definitions, and zero-cost typestate markers.
+
+/// Supported Noise Rev. 34 handshake patterns (Noise §7, §9).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Pattern {
+    /// `NN`: `-> e`, `<- e, ee`
+    NN,
+    /// `NK`: `<- s`, `...`, `-> e, es`, `<- e, ee`
+    NK,
+    /// `XX`: `-> e`, `<- e, ee, s, es`, `-> s, se`
+    XX,
+    /// `IK`: `<- s`, `...`, `-> e, es, s, ss`, `<- e, ee, se`
+    IK,
+    /// `IKpsk2`: `<- s`, `...`, `-> e, es, s, ss`, `<- e, ee, se, psk`
+    IKpsk2,
+}
+
+/// Handshake participant role.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Role {
+    Initiator,
+    Responder,
+}
+
+/// Noise Rev. 34 handshake message pattern tokens (§5.3, §9.2).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Token {
+    E,
+    S,
+    Ee,
+    Es,
+    Se,
+    Ss,
+    Psk,
+}
+
+/// Fixed-capacity token list for a single handshake message (at most 4 tokens).
+#[derive(Copy, Clone)]
+pub struct TokenList {
+    pub tokens: [Token; 4],
+    pub len: usize,
+}
+
+/// Explicit key material injected into a `HandshakeState` (pure Sans-I/O).
+#[derive(Copy, Clone)]
+pub struct HandshakeKeys {
+    /// Local static private key (32 bytes), if configured.
+    pub s_priv: Option<[u8; 32]>,
+    /// Pre-known remote static public key (32 bytes), if configured.
+    pub rs_pub: Option<[u8; 32]>,
+    /// Pre-shared key (32 bytes) for PSK patterns (`IKpsk2`).
+    pub psk: Option<[u8; 32]>,
+}
+
+impl HandshakeKeys {
+    #[total]
+    pub fn empty() -> Self {
+        HandshakeKeys {
+            s_priv: None,
+            rs_pub: None,
+            psk: None,
+        }
+    }
+}
+
+/// Returns the total number of handshake messages in `pattern`.
+#[total]
+pub fn num_messages(pattern: Pattern) -> usize
+    ensures { (result ≡ 2) ⊎ (result ≡ 3) }
+{
+    match pattern {
+        Pattern::NN => 2,
+        Pattern::NK => 2,
+        Pattern::XX => 3,
+        Pattern::IK => 2,
+        Pattern::IKpsk2 => 2,
+    }
+}
+
+/// Returns `true` iff `pattern` has a responder static pre-message (`<- s`).
+#[total]
+pub fn has_responder_pre_s(pattern: Pattern) -> bool {
+    match pattern {
+        Pattern::NN => false,
+        Pattern::NK => true,
+        Pattern::XX => false,
+        Pattern::IK => true,
+        Pattern::IKpsk2 => true,
+    }
+}
+
+/// Returns `true` iff `pattern` is a PSK pattern (requiring `MixKey(e)` on every `e` token per §9.2).
+#[total]
+pub fn is_psk_mode(pattern: Pattern) -> bool {
+    match pattern {
+        Pattern::IKpsk2 => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `role` is the sender (writer) at handshake `step` (0-indexed).
+#[total]
+pub fn step_is_write(role: Role, step: usize) -> bool {
+    match role {
+        Role::Initiator => (step % 2) == 0,
+        Role::Responder => (step % 2) == 1,
+    }
+}
+
+/// Returns the exact Noise Rev. 34 token sequence for `(pattern, step)`.
+#[total]
+pub fn message_tokens(pattern: Pattern, step: usize) -> TokenList
+    requires { step < 3 }
+    ensures { result.len ≤ 4 }
+{
+    match pattern {
+        Pattern::NN => match step {
+            0 => TokenList {
+                tokens: [Token::E, Token::E, Token::E, Token::E],
+                len: 1,
+            },
+            1 => TokenList {
+                tokens: [Token::E, Token::Ee, Token::E, Token::E],
+                len: 2,
+            },
+            _ => TokenList {
+                tokens: [Token::E, Token::E, Token::E, Token::E],
+                len: 0,
+            },
+        },
+        Pattern::NK => match step {
+            0 => TokenList {
+                tokens: [Token::E, Token::Es, Token::E, Token::E],
+                len: 2,
+            },
+            1 => TokenList {
+                tokens: [Token::E, Token::Ee, Token::E, Token::E],
+                len: 2,
+            },
+            _ => TokenList {
+                tokens: [Token::E, Token::E, Token::E, Token::E],
+                len: 0,
+            },
+        },
+        Pattern::XX => match step {
+            0 => TokenList {
+                tokens: [Token::E, Token::E, Token::E, Token::E],
+                len: 1,
+            },
+            1 => TokenList {
+                tokens: [Token::E, Token::Ee, Token::S, Token::Es],
+                len: 4,
+            },
+            2 => TokenList {
+                tokens: [Token::S, Token::Se, Token::E, Token::E],
+                len: 2,
+            },
+            _ => TokenList {
+                tokens: [Token::E, Token::E, Token::E, Token::E],
+                len: 0,
+            },
+        },
+        Pattern::IK => match step {
+            0 => TokenList {
+                tokens: [Token::E, Token::Es, Token::S, Token::Ss],
+                len: 4,
+            },
+            1 => TokenList {
+                tokens: [Token::E, Token::Ee, Token::Se, Token::E],
+                len: 3,
+            },
+            _ => TokenList {
+                tokens: [Token::E, Token::E, Token::E, Token::E],
+                len: 0,
+            },
+        },
+        Pattern::IKpsk2 => match step {
+            0 => TokenList {
+                tokens: [Token::E, Token::Es, Token::S, Token::Ss],
+                len: 4,
+            },
+            1 => TokenList {
+                tokens: [Token::E, Token::Ee, Token::Se, Token::Psk],
+                len: 4,
+            },
+            _ => TokenList {
+                tokens: [Token::E, Token::E, Token::E, Token::E],
+                len: 0,
+            },
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-cost compile-time typestate markers for turn-order enforcement (VO-2)
+// ---------------------------------------------------------------------------
+
+#[derive(Copy, Clone)]
+pub struct PatternNN;
+#[derive(Copy, Clone)]
+pub struct PatternNK;
+#[derive(Copy, Clone)]
+pub struct PatternXX;
+#[derive(Copy, Clone)]
+pub struct PatternIK;
+#[derive(Copy, Clone)]
+pub struct PatternIKpsk2;
+
+#[derive(Copy, Clone)]
+pub struct RoleInitiator;
+#[derive(Copy, Clone)]
+pub struct RoleResponder;
+
+#[derive(Copy, Clone)]
+pub struct Step0;
+#[derive(Copy, Clone)]
+pub struct Step1;
+#[derive(Copy, Clone)]
+pub struct Step2;
+#[derive(Copy, Clone)]
+pub struct Step3;

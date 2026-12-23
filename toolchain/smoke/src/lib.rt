@@ -1,0 +1,16 @@
+#![targets("x86_64-linux")]
+
+#[total]
+pub fn add_u8(a: u8, b: u8) -> u8
+    requires { a + b < 256 }
+    ensures { result ≡ specs.sum_u8 a b }
+{
+    a + b
+}
+
+#[total]
+pub fn max_u8(x: u8, y: u8) -> u8
+    ensures { result ≡ specs.larger x y }
+{
+    if x < y { y } else { x }
+}

@@ -1,0 +1,199 @@
+-- Copyright 2026 rattle-noise contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mathematical specification for FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256,
+-- and Noise §4.3 HKDF-SHA256 (2-output and 3-output).
+-- Self-contained pure AnTT specification (verifiable with `toolchain/antt.sh`).
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use ltb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ---- 32-bit word arithmetic
+
+abbrev pub u32_mod : ℕ
+u32_mod = 4294967296
+
+abbrev pub u32_add : ℕ → ℕ → ℕ
+u32_add a b = (a + b) % u32_mod
+
+abbrev pub u32_not : ℕ → ℕ
+u32_not x = 4294967295 - (x % u32_mod)
+
+abbrev pub rotr32 : ℕ → ℕ → ℕ
+rotr32 x k = bit_or (x / 2 ^ k) ((x * 2 ^ (32 - k)) % u32_mod)
+
+abbrev pub be32_to_bytes : ℕ → List ℕ
+be32_to_bytes w =
+  [ (w / 16777216) % 256, (w / 65536) % 256, (w / 256) % 256, w % 256 ]
+
+abbrev pub be64_to_bytes : ℕ → List ℕ
+be64_to_bytes n =
+  be32_to_bytes ((n / u32_mod) % u32_mod) ++ be32_to_bytes (n % u32_mod)
+
+abbrev pub load_be_u32 : List ℕ → ℕ → ℕ
+load_be_u32 xs off =
+  get_or xs off 0 * 16777216
+  + get_or xs (off + 1) 0 * 65536
+  + get_or xs (off + 2) 0 * 256
+  + get_or xs (off + 3) 0
+
+-- ---- FIPS 180-4 constants
+
+abbrev pub sha256_iv : List ℕ
+sha256_iv =
+  [ 1779033703, 3144134277, 1013904242, 2773480762
+  , 1359893119, 2600822924, 528734635, 1541459225
+  ]
+
+abbrev pub sha256_k : List ℕ
+sha256_k =
+  [ 1116352408, 1899447441, 3049323471, 3921009573
+  , 961987163, 1508970993, 2453635748, 2870763221
+  , 3624381080, 310598401, 607225278, 1426881987
+  , 1925078388, 2162078206, 2614888103, 3248222580
+  , 3835390401, 4022224774, 264347078, 604807628
+  , 770255983, 1249150122, 1555081692, 1996064986
+  , 2554220882, 2821834349, 2952996808, 3210313671
+  , 3336571891, 3584528711, 113926993, 338241895
+  , 666307205, 773529912, 1294757372, 1396182291
+  , 1695183700, 1986661051, 2177026350, 2456956037
+  , 2730485921, 2820302411, 3259730800, 3345764771
+  , 3516065817, 3600352804, 4094571909, 275423344
+  , 430227734, 506948616, 659060556, 883997877
+  , 958139571, 1322822218, 1537002063, 1747873779
+  , 1955562222, 2024104815, 2227730452, 2361852424
+  , 2428436474, 2756734187, 3204031479, 3329325298
+  ]
+
+-- ---- Message schedule & compression
+
+abbrev pub load_16_words : ℕ → List ℕ → List ℕ
+load_16_words zero _ = []
+load_16_words (suc k) blk = load_16_words k blk ++ [ load_be_u32 blk (k * 4) ]
+
+abbrev pub expand_schedule : ℕ → List ℕ → List ℕ
+expand_schedule zero w = w
+expand_schedule (suc rem) w =
+  let i = length w in
+  let w15 = get_or w (i - 15) 0 in
+  let w2 = get_or w (i - 2) 0 in
+  let s0 = bit_xor (bit_xor (rotr32 w15 7) (rotr32 w15 18)) (w15 / 8) in
+  let s1 = bit_xor (bit_xor (rotr32 w2 17) (rotr32 w2 19)) (w2 / 1024) in
+  let next = u32_add (u32_add (u32_add (get_or w (i - 16) 0) s0) (get_or w (i - 7) 0)) s1 in
+  expand_schedule rem (w ++ [ next ])
+
+abbrev pub sha256_round : List ℕ → ℕ → ℕ → List ℕ
+sha256_round st ki wi =
+  let a = get_or st 0 0 in
+  let b = get_or st 1 0 in
+  let c = get_or st 2 0 in
+  let d = get_or st 3 0 in
+  let e = get_or st 4 0 in
+  let f = get_or st 5 0 in
+  let g = get_or st 6 0 in
+  let h = get_or st 7 0 in
+  let s1 = bit_xor (bit_xor (rotr32 e 6) (rotr32 e 11)) (rotr32 e 25) in
+  let ch = bit_xor (bit_and e f) (bit_and (u32_not e) g) in
+  let temp1 = u32_add (u32_add (u32_add (u32_add h s1) ch) ki) wi in
+  let s0 = bit_xor (bit_xor (rotr32 a 2) (rotr32 a 13)) (rotr32 a 22) in
+  let maj = bit_xor (bit_xor (bit_and a b) (bit_and a c)) (bit_and b c) in
+  let temp2 = u32_add s0 maj in
+  [ u32_add temp1 temp2, a, b, c, u32_add d temp1, e, f, g ]
+
+abbrev pub sha256_rounds : ℕ → ℕ → List ℕ → List ℕ → List ℕ
+sha256_rounds zero _ st _ = st
+sha256_rounds (suc rem) idx st w =
+  sha256_rounds rem (suc idx) (sha256_round st (get_or sha256_k idx 0) (get_or w idx 0)) w
+
+abbrev pub add_vec8 : List ℕ → List ℕ → List ℕ
+add_vec8 x y =
+  [ u32_add (get_or x 0 0) (get_or y 0 0)
+  , u32_add (get_or x 1 0) (get_or y 1 0)
+  , u32_add (get_or x 2 0) (get_or y 2 0)
+  , u32_add (get_or x 3 0) (get_or y 3 0)
+  , u32_add (get_or x 4 0) (get_or y 4 0)
+  , u32_add (get_or x 5 0) (get_or y 5 0)
+  , u32_add (get_or x 6 0) (get_or y 6 0)
+  , u32_add (get_or x 7 0) (get_or y 7 0)
+  ]
+
+abbrev pub sha256_compress : List ℕ → List ℕ → List ℕ
+sha256_compress st blk =
+  let w = expand_schedule 48 (load_16_words 16 blk) in
+  add_vec8 st (sha256_rounds 64 0 st w)
+
+abbrev pub sha256_pad : List ℕ → List ℕ
+sha256_pad msg =
+  let bit_len = length msg * 8 in
+  let rem = (length msg + 1) % 64 in
+  let zeros = cond (ltb 56 rem) (64 - rem + 56) (56 - rem) in
+  msg ++ [ 128 ] ++ replicate zeros 0 ++ be64_to_bytes bit_len
+
+abbrev pub sha256_blocks_fuel : ℕ → List ℕ → List ℕ → List ℕ
+sha256_blocks_fuel zero st _ = st
+sha256_blocks_fuel (suc fuel) st [] = st
+sha256_blocks_fuel (suc fuel) st bs =
+  sha256_blocks_fuel fuel (sha256_compress st (take 64 bs)) (drop 64 bs)
+
+abbrev pub words8_to_bytes : List ℕ → List ℕ
+words8_to_bytes st =
+  be32_to_bytes (get_or st 0 0) ++ be32_to_bytes (get_or st 1 0)
+  ++ be32_to_bytes (get_or st 2 0) ++ be32_to_bytes (get_or st 3 0)
+  ++ be32_to_bytes (get_or st 4 0) ++ be32_to_bytes (get_or st 5 0)
+  ++ be32_to_bytes (get_or st 6 0) ++ be32_to_bytes (get_or st 7 0)
+
+abbrev pub sha256 : List ℕ → List ℕ
+sha256 msg =
+  let padded = sha256_pad msg in
+  let final_st = sha256_blocks_fuel (length padded) sha256_iv padded in
+  words8_to_bytes final_st
+
+-- ---- HMAC-SHA256 & HKDF-SHA256 (RFC 2104, Noise §4.3)
+
+abbrev pub xor_const_bytes : ℕ → List ℕ → List ℕ
+xor_const_bytes _ [] = []
+xor_const_bytes c (b ∷ bs) = bit_xor b c ∷ xor_const_bytes c bs
+
+abbrev pub hmac_sha256 : List ℕ → List ℕ → List ℕ
+hmac_sha256 key msg =
+  let k_short = cond (ltb 64 (length key)) (sha256 key) key in
+  let k0 = k_short ++ replicate (64 - length k_short) 0 in
+  let ipad = xor_const_bytes 54 k0 in
+  let opad = xor_const_bytes 92 k0 in
+  sha256 (opad ++ sha256 (ipad ++ msg))
+
+abbrev pub hkdf_sha256_2 : List ℕ → List ℕ → List ℕ × List ℕ
+hkdf_sha256_2 ck ikm =
+  let temp_key = hmac_sha256 ck ikm in
+  let out1 = hmac_sha256 temp_key [ 1 ] in
+  let out2 = hmac_sha256 temp_key (out1 ++ [ 2 ]) in
+  (out1, out2)
+
+abbrev pub hkdf_sha256_3 : List ℕ → List ℕ → List ℕ × List ℕ × List ℕ
+hkdf_sha256_3 ck ikm =
+  let temp_key = hmac_sha256 ck ikm in
+  let out1 = hmac_sha256 temp_key [ 1 ] in
+  let out2 = hmac_sha256 temp_key (out1 ++ [ 2 ]) in
+  let out3 = hmac_sha256 temp_key (out2 ++ [ 3 ]) in
+  (out1, out2, out3)
+
+-- ---- Verified Structural Lemmas
+
+-- SHA-256 output is always 32 bytes.
+pub words8_to_bytes_len : (st : List ℕ) → length (words8_to_bytes st) ≡ 32
+words8_to_bytes_len st = refl
+
+pub sha256_len : (msg : List ℕ) → length (sha256 msg) ≡ 32
+sha256_len msg = words8_to_bytes_len (sha256_blocks_fuel (length (sha256_pad msg)) sha256_iv (sha256_pad msg))
+
+pub hmac_sha256_len : (key msg : List ℕ) → length (hmac_sha256 key msg) ≡ 32
+hmac_sha256_len key msg =
+  let k_short = cond (ltb 64 (length key)) (sha256 key) key in
+  let k0 = k_short ++ replicate (64 - length k_short) 0 in
+  let ipad = xor_const_bytes 54 k0 in
+  let opad = xor_const_bytes 92 k0 in
+  sha256_len (opad ++ sha256 (ipad ++ msg))

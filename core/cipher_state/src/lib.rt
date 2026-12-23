@@ -1,0 +1,217 @@
+// Copyright 2026 rattle-noise contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Noise Protocol Framework (Rev. 34) §5.1 `CipherState`.
+//!
+//! Guarantees strict `n == MAX_NONCE` rejection, atomic error preservation,
+//! nonce monotonicity, and `#[never_panics]` + `#[total]` execution.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use core::marker::PhantomData;
+use traits::{
+    copy_bytes, Cipher, NoiseError, MAX_MESSAGE_LEN, MAX_NONCE, MAX_TRANSPORT_PLAINTEXT_LEN,
+    TAGLEN,
+};
+
+ghost { from native.List use take };
+
+/// Noise §5.1 `CipherState` parameterized over an abstract `Cipher`.
+pub struct CipherState<C: Cipher> {
+    k: Option<[u8; 32]>,
+    n: u64,
+    _cipher: PhantomData<C>,
+}
+
+impl<C: Cipher> Copy for CipherState<C> {}
+
+impl<C: Cipher> Clone for CipherState<C> {
+    #[total]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C: Cipher> CipherState<C> {
+    /// Noise §5.1 `InitializeKey(key)`: sets `k = key` and resets `n = 0`.
+    #[total]
+    pub fn initialize_key(key: Option<[u8; 32]>) -> Self
+        ensures { (result.k ≡ key) × (result.n ≡ 0) }
+    {
+        CipherState {
+            k: key,
+            n: 0,
+            _cipher: PhantomData,
+        }
+    }
+
+    /// Noise §5.1 `HasKey()`: returns `true` iff `k` is non-empty.
+    #[total]
+    pub fn has_key(&self) -> bool
+        ensures {
+            elim self.now.k [
+                Some _ ↦ result ≡ true
+                | None ↦ result ≡ false
+            ]
+        }
+    {
+        match self.k {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Returns the current nonce value `n`.
+    #[total]
+    pub fn nonce(&self) -> u64
+        ensures { result ≡ self.now.n }
+    {
+        self.n
+    }
+
+    /// Noise §5.1 `SetNonce(nonce)`: sets `n = nonce` without modifying `k`.
+    #[total]
+    pub fn set_nonce(&mut self, nonce: u64)
+        ensures { (self.new.n ≡ nonce) × (self.new.k ≡ self.old.k) }
+    {
+        self.n = nonce;
+    }
+
+    /// Noise §5.1 `EncryptWithAd(ad, plaintext)`.
+    ///
+    /// - If `k` is `None`: copies `plaintext` into `out` without checking or incrementing `n`.
+    /// - If `k` is `Some(key)`: rejects `n == MAX_NONCE` with `NoiseError::NonceExhausted`;
+    ///   otherwise encrypts with `(key, n, ad)` and increments `n` only on success.
+    /// - Atomic on error: any `Err` leaves `self` bit-for-bit identical to `old(self)`.
+    #[total]
+    pub fn encrypt_with_ad(
+        &mut self,
+        ad: &[u8],
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, NoiseError>
+        ensures {
+            elim result [
+                Err _ ↦ self.new ≡ self.old
+                | Ok written ↦ elim self.old.k [
+                    None ↦ (self.new ≡ self.old)
+                        × (written ≡ length plaintext.now)
+                        × (take written out.new ≡ plaintext.now)
+                    | Some key ↦ (self.old.n < types.MAX_NONCE)
+                        × (self.new.k ≡ Some key)
+                        × (self.new.n ≡ self.old.n + 1)
+                        × (written ≡ length plaintext.now + 16)
+                        × (take written out.new ≡ C-Cipher.spec_encrypt key self.old.n ad.now plaintext.now)
+                ]
+            ]
+        }
+    {
+        match self.k {
+            None => {
+                if plaintext.len() > MAX_MESSAGE_LEN {
+                    return Err(NoiseError::MessageTooLong);
+                }
+                if out.len() < plaintext.len() {
+                    return Err(NoiseError::BufferTooSmall);
+                }
+                copy_bytes(plaintext, out);
+                Ok(plaintext.len())
+            }
+            Some(key) => {
+                if self.n == MAX_NONCE {
+                    return Err(NoiseError::NonceExhausted);
+                }
+                if plaintext.len() > MAX_TRANSPORT_PLAINTEXT_LEN {
+                    return Err(NoiseError::MessageTooLong);
+                }
+                if out.len() < plaintext.len() + TAGLEN {
+                    return Err(NoiseError::BufferTooSmall);
+                }
+                let written = C::encrypt(&key, self.n, ad, plaintext, out)?;
+                self.n += 1;
+                Ok(written)
+            }
+        }
+    }
+
+    /// Noise §5.1 `DecryptWithAd(ad, ciphertext)`.
+    ///
+    /// - If `k` is `None`: copies `ciphertext` into `out` without checking or incrementing `n`.
+    /// - If `k` is `Some(key)`: rejects `n == MAX_NONCE` with `NoiseError::NonceExhausted`;
+    ///   otherwise decrypts with `(key, n, ad)` and increments `n` only on success.
+    /// - Atomic on error: any `Err` (including `AuthFailed`) leaves `self` unchanged.
+    #[total]
+    pub fn decrypt_with_ad(
+        &mut self,
+        ad: &[u8],
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, NoiseError>
+        ensures {
+            elim result [
+                Err _ ↦ self.new ≡ self.old
+                | Ok written ↦ elim self.old.k [
+                    None ↦ (self.new ≡ self.old)
+                        × (written ≡ length ciphertext.now)
+                        × (take written out.new ≡ ciphertext.now)
+                    | Some key ↦ (self.old.n < types.MAX_NONCE)
+                        × (self.new.k ≡ Some key)
+                        × (self.new.n ≡ self.old.n + 1)
+                        × (C-Cipher.spec_decrypt key self.old.n ad.now ciphertext.now ≡ Some (take written out.new))
+                ]
+            ]
+        }
+    {
+        match self.k {
+            None => {
+                if ciphertext.len() > MAX_MESSAGE_LEN {
+                    return Err(NoiseError::MessageTooLong);
+                }
+                if out.len() < ciphertext.len() {
+                    return Err(NoiseError::BufferTooSmall);
+                }
+                copy_bytes(ciphertext, out);
+                Ok(ciphertext.len())
+            }
+            Some(key) => {
+                if self.n == MAX_NONCE {
+                    return Err(NoiseError::NonceExhausted);
+                }
+                if ciphertext.len() < TAGLEN {
+                    return Err(NoiseError::MessageTooShort);
+                }
+                if ciphertext.len() > MAX_MESSAGE_LEN {
+                    return Err(NoiseError::MessageTooLong);
+                }
+                if out.len() < ciphertext.len() - TAGLEN {
+                    return Err(NoiseError::BufferTooSmall);
+                }
+                let written = C::decrypt(&key, self.n, ad, ciphertext, out)?;
+                self.n += 1;
+                Ok(written)
+            }
+        }
+    }
+
+    /// Noise §5.1 `Rekey()`: replaces `k` with `REKEY(k)` without resetting `n`.
+    #[total]
+    pub fn rekey(&mut self) -> Result<(), NoiseError>
+        ensures {
+            elim self.old.k [
+                None ↦ (result ≡ Err types.EmptyKey) × (self.new ≡ self.old)
+                | Some key ↦ (result ≡ Ok tt)
+                    × (self.new.k ≡ Some (C-Cipher.spec_rekey key))
+                    × (self.new.n ≡ self.old.n)
+            ]
+        }
+    {
+        match self.k {
+            None => Err(NoiseError::EmptyKey),
+            Some(key) => {
+                self.k = Some(C::rekey(&key));
+                Ok(())
+            }
+        }
+    }
+}

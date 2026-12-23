@@ -1,0 +1,304 @@
+-- Noise Protocol Framework (Revision 34) — §5.1 CipherState & Formal Proofs
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use length
+from noise_proto.Types use
+    AuthFailed, Bytes, Cipher, EmptyKey, MAX_MESSAGE_LEN, MAX_NONCE,
+    MAX_TRANSPORT_PLAINTEXT_LEN, MessageTooLong, MessageTooShort, NoiseError, NonceExhausted,
+    Result, TAGLEN, err, ok
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use Path, refl, ◌≡◌
+
+-- ============================================================================
+-- §5.1 CipherState Definition
+-- ============================================================================
+
+pub record CipherState : Type 0 where
+  pub k : Option Bytes
+  pub n : ℕ
+
+abbrev pub initialize_key : Option Bytes → CipherState
+initialize_key key = record { k = key; n = 0 }
+
+abbrev pub has_key : CipherState → Bool
+has_key cs = elim cs.k [ none ↦ false | some _ ↦ true ]
+
+abbrev pub set_nonce : CipherState → ℕ → CipherState
+set_nonce cs nonce = record cs { n = nonce }
+
+-- ============================================================================
+-- §5.1 CipherState Operations (Total, Atomic-on-Error)
+-- ============================================================================
+
+unfoldable pub encrypt_with_ad :
+    Cipher → CipherState → Bytes → Bytes →
+    Result (CipherState × Bytes) (CipherState × NoiseError)
+encrypt_with_ad C cs ad pt =
+    elim cs.k
+      [ none ↦
+          cond (ltb MAX_MESSAGE_LEN (length pt))
+            (err (cs, MessageTooLong))
+            (ok (cs, pt))
+      | some key ↦
+          cond (eqb cs.n MAX_NONCE)
+            (err (cs, NonceExhausted))
+            (cond (ltb MAX_TRANSPORT_PLAINTEXT_LEN (length pt))
+              (err (cs, MessageTooLong))
+              (ok (record cs { n = cs.n + 1 }, C.encrypt key cs.n ad pt))) ]
+
+unfoldable pub decrypt_with_ad :
+    Cipher → CipherState → Bytes → Bytes →
+    Result (CipherState × Bytes) (CipherState × NoiseError)
+decrypt_with_ad C cs ad ct =
+    elim cs.k
+      [ none ↦
+          cond (ltb MAX_MESSAGE_LEN (length ct))
+            (err (cs, MessageTooLong))
+            (ok (cs, ct))
+      | some key ↦
+          cond (eqb cs.n MAX_NONCE)
+            (err (cs, NonceExhausted))
+            (cond (ltb (length ct) TAGLEN)
+              (err (cs, MessageTooShort))
+              (cond (ltb MAX_MESSAGE_LEN (length ct))
+                (err (cs, MessageTooLong))
+                (elim (C.decrypt key cs.n ad ct)
+                  [ none ↦ err (cs, AuthFailed)
+                  | some pt ↦ ok (record cs { n = cs.n + 1 }, pt) ]))) ]
+
+unfoldable pub rekey :
+    Cipher → CipherState → Result CipherState (CipherState × NoiseError)
+rekey C cs =
+    elim cs.k
+      [ none ↦ err (cs, EmptyKey)
+      | some key ↦ ok (record cs { k = some (C.rekey key) }) ]
+
+-- ============================================================================
+-- Helper: Result constructors are disjoint and injective
+-- ============================================================================
+
+pub ok_inj : {A E : Type 0} {x y : A} → Path (Result A E) (ok x) (ok y) → x ≡ y
+ok_inj h = cc
+
+pub err_inj : {A E : Type 0} {x y : E} → Path (Result A E) (err x) (err y) → x ≡ y
+err_inj h = cc
+
+-- ============================================================================
+-- Theorem 1: Nonce Monotonicity (n' == n + 1 on success with key)
+-- ============================================================================
+
+pub encrypt_nonce_monotonic :
+    (C : Cipher) (cs cs' : CipherState) (ad pt ct : Bytes) →
+    has_key cs ≡ true →
+    encrypt_with_ad C cs ad pt ≡ ok (cs', ct) →
+    (cs'.n ≡ cs.n + 1) × (cs'.k ≡ cs.k)
+unfolding encrypt_with_ad
+encrypt_nonce_monotonic C (record { k = none; n = n }) cs' ad pt ct hk he =
+    absurd (cc hk)
+encrypt_nonce_monotonic C (record { k = some key; n = n }) cs' ad pt ct hk he =
+    grind_qf
+
+pub decrypt_nonce_monotonic :
+    (C : Cipher) (cs cs' : CipherState) (ad ct pt : Bytes) →
+    has_key cs ≡ true →
+    decrypt_with_ad C cs ad ct ≡ ok (cs', pt) →
+    (cs'.n ≡ cs.n + 1) × (cs'.k ≡ cs.k)
+unfolding decrypt_with_ad
+decrypt_nonce_monotonic C (record { k = none; n = n }) cs' ad ct pt hk hd =
+    absurd (cc hk)
+decrypt_nonce_monotonic C (record { k = some key; n = n }) cs' ad ct pt hk hd =
+    go (C.decrypt key n ad ct) hd
+  where
+    go :
+        (r : Option Bytes) →
+        cond {A = Result (CipherState × Bytes) (CipherState × NoiseError)} (eqb n MAX_NONCE)
+          (err (record { k = some key; n = n }, NonceExhausted))
+          (cond (ltb (length ct) TAGLEN)
+            (err (record { k = some key; n = n }, MessageTooShort))
+            (cond (ltb MAX_MESSAGE_LEN (length ct))
+              (err (record { k = some key; n = n }, MessageTooLong))
+              (elim r
+                [ none ↦ err (record { k = some key; n = n }, AuthFailed)
+                | some p ↦ ok (record { k = some key; n = n + 1 }, p) ])))
+          ≡ ok (cs', pt) →
+        (cs'.n ≡ n + 1) × (cs'.k ≡ some key)
+    go none h = grind_qf
+    go (some p) h = grind_qf
+
+-- ============================================================================
+-- Theorem 2: Nonce Exhaustion Rejection (n == MAX_NONCE -> Err NonceExhausted)
+-- ============================================================================
+
+pub encrypt_nonce_exhausted :
+    (C : Cipher) (cs : CipherState) (ad pt : Bytes) →
+    has_key cs ≡ true →
+    cs.n ≡ MAX_NONCE →
+    encrypt_with_ad C cs ad pt ≡ err (cs, NonceExhausted)
+unfolding encrypt_with_ad
+encrypt_nonce_exhausted C (record { k = none; n = n }) ad pt hk hn =
+    absurd (cc hk)
+encrypt_nonce_exhausted C (record { k = some key; n = n }) ad pt hk hn =
+    grind_qf
+
+pub decrypt_nonce_exhausted :
+    (C : Cipher) (cs : CipherState) (ad ct : Bytes) →
+    has_key cs ≡ true →
+    cs.n ≡ MAX_NONCE →
+    decrypt_with_ad C cs ad ct ≡ err (cs, NonceExhausted)
+unfolding decrypt_with_ad
+decrypt_nonce_exhausted C (record { k = none; n = n }) ad ct hk hn =
+    absurd (cc hk)
+decrypt_nonce_exhausted C (record { k = some key; n = n }) ad ct hk hn =
+    grind_qf
+
+-- ============================================================================
+-- Theorem 3: Empty-Key Passthrough & Rekey Rules
+-- ============================================================================
+
+pub encrypt_empty_key_passthrough :
+    (C : Cipher) (cs : CipherState) (ad pt : Bytes) →
+    cs.k ≡ none →
+    length pt ≤ MAX_MESSAGE_LEN →
+    encrypt_with_ad C cs ad pt ≡ ok (cs, pt)
+unfolding encrypt_with_ad
+encrypt_empty_key_passthrough C (record { k = none; n = n }) ad pt hk hlen =
+    grind_qf
+encrypt_empty_key_passthrough C (record { k = some key; n = n }) ad pt hk hlen =
+    absurd (cc hk)
+
+pub decrypt_empty_key_passthrough :
+    (C : Cipher) (cs : CipherState) (ad ct : Bytes) →
+    cs.k ≡ none →
+    length ct ≤ MAX_MESSAGE_LEN →
+    decrypt_with_ad C cs ad ct ≡ ok (cs, ct)
+unfolding decrypt_with_ad
+decrypt_empty_key_passthrough C (record { k = none; n = n }) ad ct hk hlen =
+    grind_qf
+decrypt_empty_key_passthrough C (record { k = some key; n = n }) ad ct hk hlen =
+    absurd (cc hk)
+
+pub rekey_empty_key :
+    (C : Cipher) (cs : CipherState) →
+    cs.k ≡ none →
+    rekey C cs ≡ err (cs, EmptyKey)
+unfolding rekey
+rekey_empty_key C (record { k = none; n = n }) hk = refl
+rekey_empty_key C (record { k = some key; n = n }) hk = absurd (cc hk)
+
+pub rekey_preserves_nonce :
+    (C : Cipher) (cs cs' : CipherState) →
+    rekey C cs ≡ ok cs' →
+    (cs'.n ≡ cs.n) × (has_key cs' ≡ true)
+unfolding rekey
+rekey_preserves_nonce C (record { k = none; n = n }) cs' hr = absurd (cc hr)
+rekey_preserves_nonce C (record { k = some key; n = n }) cs' hr = grind_qf
+
+-- ============================================================================
+-- Theorem 4: Atomic Rollback on Failure (encrypt_with_ad & decrypt_with_ad)
+-- ============================================================================
+
+pub encrypt_atomic_rollback :
+    (C : Cipher) (cs cs' : CipherState) (ad pt : Bytes) (e : NoiseError) →
+    encrypt_with_ad C cs ad pt ≡ err (cs', e) →
+    cs' ≡ cs
+unfolding encrypt_with_ad
+encrypt_atomic_rollback C (record { k = none; n = n }) cs' ad pt e h = grind_qf
+encrypt_atomic_rollback C (record { k = some key; n = n }) cs' ad pt e h = grind_qf
+
+pub decrypt_atomic_rollback :
+    (C : Cipher) (cs cs' : CipherState) (ad ct : Bytes) (e : NoiseError) →
+    decrypt_with_ad C cs ad ct ≡ err (cs', e) →
+    cs' ≡ cs
+unfolding decrypt_with_ad
+decrypt_atomic_rollback C (record { k = none; n = n }) cs' ad ct e h = grind_qf
+decrypt_atomic_rollback C (record { k = some key; n = n }) cs' ad ct e h =
+    go (C.decrypt key n ad ct) h
+  where
+    go :
+        (r : Option Bytes) →
+        cond {A = Result (CipherState × Bytes) (CipherState × NoiseError)} (eqb n MAX_NONCE)
+          (err (record { k = some key; n = n }, NonceExhausted))
+          (cond (ltb (length ct) TAGLEN)
+            (err (record { k = some key; n = n }, MessageTooShort))
+            (cond (ltb MAX_MESSAGE_LEN (length ct))
+              (err (record { k = some key; n = n }, MessageTooLong))
+              (elim r
+                [ none ↦ err (record { k = some key; n = n }, AuthFailed)
+                | some p ↦ ok (record { k = some key; n = n + 1 }, p) ])))
+          ≡ err (cs', e) →
+        cs' ≡ record { k = some key; n = n }
+    go none h1 = grind_qf
+    go (some p) h1 = grind_qf
+
+pub decrypt_auth_failed_atomic :
+    (C : Cipher) (key ad ct : Bytes) (n : ℕ) →
+    n < MAX_NONCE →
+    TAGLEN ≤ length ct →
+    length ct ≤ MAX_MESSAGE_LEN →
+    C.decrypt key n ad ct ≡ none →
+    decrypt_with_ad C (record { k = some key; n = n }) ad ct
+      ≡ err (record { k = some key; n = n }, AuthFailed)
+unfolding decrypt_with_ad
+decrypt_auth_failed_atomic C key ad ct n hn hlo hhi hdec =
+    rw hdec grind_qf
+
+-- ============================================================================
+-- Theorem 5: CipherState Round-Trip (Keyed & General Synchronized States)
+-- ============================================================================
+
+pub cipher_state_encrypt_keyed :
+    (C : Cipher) (key ad pt : Bytes) (n : ℕ) →
+    n < MAX_NONCE →
+    length pt ≤ MAX_TRANSPORT_PLAINTEXT_LEN →
+    encrypt_with_ad C (record { k = some key; n = n }) ad pt
+      ≡ ok (record { k = some key; n = n + 1 }, C.encrypt key n ad pt)
+unfolding encrypt_with_ad
+cipher_state_encrypt_keyed C key ad pt n hn hlen = grind_qf
+
+pub cipher_state_round_trip_keyed :
+    (C : Cipher) (key ad pt : Bytes) (n : ℕ) →
+    n < MAX_NONCE →
+    length pt ≤ MAX_TRANSPORT_PLAINTEXT_LEN →
+    decrypt_with_ad C (record { k = some key; n = n }) ad (C.encrypt key n ad pt)
+      ≡ ok (record { k = some key; n = n + 1 }, pt)
+unfolding decrypt_with_ad
+cipher_state_round_trip_keyed C key ad pt n hn hlen =
+    let ct_len : length (C.encrypt key n ad pt) ≡ length pt + TAGLEN =
+          C.encrypt_len key n ad pt hlen
+    in
+    let dec_eq : C.decrypt key n ad (C.encrypt key n ad pt) ≡ some pt =
+          C.aead_round_trip key n ad pt hlen
+    in
+    rw dec_eq (grind_qf ct_len)
+
+pub cipher_state_round_trip :
+    (C : Cipher) (cs cs' : CipherState) (ad pt ct : Bytes) →
+    encrypt_with_ad C cs ad pt ≡ ok (cs', ct) →
+    decrypt_with_ad C cs ad ct ≡ ok (cs', pt)
+unfolding encrypt_with_ad decrypt_with_ad
+cipher_state_round_trip C (record { k = none; n = n }) cs' ad pt ct he =
+    grind_qf
+cipher_state_round_trip C (record { k = some key; n = n }) cs' ad pt ct he =
+    let hlen : length pt ≤ MAX_TRANSPORT_PLAINTEXT_LEN = grind_qf in
+    let ct_eq : ct ≡ C.encrypt key n ad pt = grind_qf in
+    let cs'_eq : cs' ≡ record { k = some key; n = n + 1 } = grind_qf in
+    let ct_len : length (C.encrypt key n ad pt) ≡ length pt + TAGLEN =
+          C.encrypt_len key n ad pt hlen
+    in
+    let dec_eq : C.decrypt key n ad (C.encrypt key n ad pt) ≡ some pt =
+          C.aead_round_trip key n ad pt hlen
+    in
+    rw (ct_eq, cs'_eq, dec_eq) (grind_qf ct_len)
+
+pub cipher_state_ct_len :
+    (C : Cipher) (cs cs' : CipherState) (ad pt ct : Bytes) →
+    encrypt_with_ad C cs ad pt ≡ ok (cs', ct) →
+    length ct ≡ cond (has_key cs) (length pt + TAGLEN) (length pt)
+unfolding encrypt_with_ad
+cipher_state_ct_len C (record { k = none; n = n }) cs' ad pt ct he = grind_qf
+cipher_state_ct_len C (record { k = some key; n = n }) cs' ad pt ct he =
+    let hlen : length pt ≤ MAX_TRANSPORT_PLAINTEXT_LEN = grind_qf in
+    let ct_eq : ct ≡ C.encrypt key n ad pt = grind_qf in
+    rw ct_eq (C.encrypt_len key n ad pt hlen)

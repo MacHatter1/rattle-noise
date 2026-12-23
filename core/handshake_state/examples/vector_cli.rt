@@ -1,0 +1,705 @@
+// Copyright 2026 rattle-noise contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rattle stdin/stdout hex protocol runner for `interop/vector-check --external`.
+//!
+//! Implements all 7 commands documented in `interop/README.md`:
+//! - `SHA256 <hex_or_->`
+//! - `BLAKE2S <hex_or_->`
+//! - `X25519 <scalar_hex32> <u_coord_hex32>`
+//! - `CHACHAPOLY_ENCRYPT <key_hex32> <nonce_hex12> <aad_hex_or_-> <pt_hex_or_->`
+//! - `CHACHAPOLY_DECRYPT <key_hex32> <nonce_hex12> <aad_hex_or_-> <ct_plus_tag_hex>`
+//! - `NOISE_VECTOR <protocol_name> <init_prologue> <resp_prologue> <init_s> <init_e>
+//!                 <init_rs> <resp_s> <resp_e> <resp_rs> <init_psks_csv> <resp_psks_csv>
+//!                 <payload_0> ... <payload_k>`
+//! - `QUIT`
+
+#![targets("x86_64-linux")]
+
+use handshake_state::patterns::{HandshakeKeys, Pattern, Role};
+use handshake_state::suites::{init_blake2s_core, init_sha256_core};
+use handshake_state::HandshakeCore;
+use std::io::{self, Errno};
+use traits::{Cipher, Dh, Hash, NoiseError, MAX_MESSAGE_LEN, TAGLEN};
+
+const STDIN_FD: u32 = 0;
+const STDOUT_FD: u32 = 1;
+
+#[total]
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn nibble_to_hex(n: u8) -> u8 {
+    let v = n & 0x0f;
+    if v < 10 {
+        b'0' + v
+    } else {
+        b'a' + (v - 10)
+    }
+}
+
+#[total]
+fn encode_hex(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        out.push(nibble_to_hex(b >> 4));
+        out.push(nibble_to_hex(b & 0x0f));
+        i += 1;
+    }
+    out
+}
+
+#[total]
+fn decode_hex(tok: &[u8]) -> Result<Vec<u8>, ()> {
+    if (tok.len() % 2) != 0 {
+        return Err(());
+    }
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < tok.len() {
+        let hi = match hex_nibble(tok[i]) {
+            Some(v) => v,
+            None => return Err(()),
+        };
+        let lo = match hex_nibble(tok[i + 1]) {
+            Some(v) => v,
+            None => return Err(()),
+        };
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
+}
+
+#[total]
+fn parse_hex_or_dash(tok: &[u8]) -> Result<Vec<u8>, ()> {
+    if tok.len() == 1 && tok[0] == b'-' {
+        Ok(Vec::new())
+    } else {
+        decode_hex(tok)
+    }
+}
+
+#[total]
+fn decode_hex_32(tok: &[u8]) -> Result<[u8; 32], ()> {
+    let v = decode_hex(tok)?;
+    if v.len() != 32 {
+        return Err(());
+    }
+    let mut arr = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        arr[i] = v[i];
+        i += 1;
+    }
+    Ok(arr)
+}
+
+#[total]
+fn decode_opt_32(tok: &[u8]) -> Result<Option<[u8; 32]>, ()> {
+    if tok.len() == 1 && tok[0] == b'-' {
+        Ok(None)
+    } else {
+        let arr = decode_hex_32(tok)?;
+        Ok(Some(arr))
+    }
+}
+
+#[total]
+fn decode_first_psk(tok: &[u8]) -> Result<Option<[u8; 32]>, ()> {
+    if tok.len() == 1 && tok[0] == b'-' {
+        return Ok(None);
+    }
+    // Find first comma (if multiple CSV PSKs are provided).
+    let mut end: usize = 0;
+    while end < tok.len() && tok[end] != b',' {
+        end += 1;
+    }
+    let (first, _) = tok.split_at(end);
+    let arr = decode_hex_32(first)?;
+    Ok(Some(arr))
+}
+
+#[total]
+fn decode_hex_12(tok: &[u8]) -> Result<[u8; 12], ()> {
+    let v = decode_hex(tok)?;
+    if v.len() != 12 {
+        return Err(());
+    }
+    let mut arr = [0u8; 12];
+    let mut i: usize = 0;
+    while i < 12 {
+        arr[i] = v[i];
+        i += 1;
+    }
+    Ok(arr)
+}
+
+#[total]
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn append_slice(dst: &mut Vec<u8>, src: &[u8]) {
+    let mut i: usize = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+#[total]
+fn split_tokens(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut tokens = Vec::new();
+    let mut i: usize = 0;
+    while i < line.len() {
+        while i < line.len()
+            && (line[i] == b' ' || line[i] == b'\t' || line[i] == b'\r' || line[i] == b'\n')
+        {
+            i += 1;
+        }
+        if i >= line.len() {
+            break;
+        }
+        let mut tok = Vec::new();
+        while i < line.len()
+            && line[i] != b' '
+            && line[i] != b'\t'
+            && line[i] != b'\r'
+            && line[i] != b'\n'
+        {
+            tok.push(line[i]);
+            i += 1;
+        }
+        tokens.push(tok);
+    }
+    tokens
+}
+
+#[total]
+fn chachapoly_encrypt_raw(
+    key: &[u8; 32],
+    nonce12: &[u8; 12],
+    aad: &[u8],
+    pt: &[u8],
+) -> Result<Vec<u8>, ()> {
+    if pt.len() > MAX_MESSAGE_LEN {
+        return Err(());
+    }
+    let block0 = chacha20poly1305::chacha20_block(key, 0, nonce12);
+    let mut otk = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        otk[i] = block0[i];
+        i += 1;
+    }
+    let mut ct = Vec::new();
+    let mut j: usize = 0;
+    while j < pt.len() {
+        ct.push(0);
+        j += 1;
+    }
+    chacha20poly1305::chacha20_xor(key, 1, nonce12, pt, &mut ct);
+    let tag = chacha20poly1305::poly1305_aead_mac(&otk, aad, &ct);
+    append_slice(&mut ct, &tag);
+    Ok(ct)
+}
+
+#[total]
+fn chachapoly_decrypt_raw(
+    key: &[u8; 32],
+    nonce12: &[u8; 12],
+    aad: &[u8],
+    ct_and_tag: &[u8],
+) -> Result<Vec<u8>, ()> {
+    if ct_and_tag.len() < TAGLEN {
+        return Err(());
+    }
+    let pt_len = ct_and_tag.len() - TAGLEN;
+    if pt_len > MAX_MESSAGE_LEN {
+        return Err(());
+    }
+    let (ct, tag_slice) = ct_and_tag.split_at(pt_len);
+
+    let block0 = chacha20poly1305::chacha20_block(key, 0, nonce12);
+    let mut otk = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32 {
+        otk[i] = block0[i];
+        i += 1;
+    }
+    let expected_tag = chacha20poly1305::poly1305_aead_mac(&otk, aad, ct);
+    let mut provided_tag = [0u8; 16];
+    let mut k: usize = 0;
+    while k < TAGLEN {
+        provided_tag[k] = tag_slice[k];
+        k += 1;
+    }
+    if !chacha20poly1305::ct_eq_16(&expected_tag, &provided_tag) {
+        return Err(());
+    }
+    let mut pt = Vec::new();
+    let mut j: usize = 0;
+    while j < pt_len {
+        pt.push(0);
+        j += 1;
+    }
+    chacha20poly1305::chacha20_xor(key, 1, nonce12, ct, &mut pt);
+    Ok(pt)
+}
+
+#[total]
+fn run_noise_pair<C: Cipher, H: Hash, D: Dh>(
+    mut init: HandshakeCore<C, H, D>,
+    mut resp: HandshakeCore<C, H, D>,
+    init_e: Option<[u8; 32]>,
+    resp_e: Option<[u8; 32]>,
+    payloads: &[Vec<u8>],
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), NoiseError> {
+    let mut sendbuf = [0u8; MAX_MESSAGE_LEN];
+    let mut recvbuf = [0u8; MAX_MESSAGE_LEN];
+    let mut cts: Vec<Vec<u8>> = Vec::new();
+    let mut idx: usize = 0;
+
+    while !init.is_finished() {
+        if idx >= payloads.len() {
+            return Err(NoiseError::MessageTooShort);
+        }
+        let payload = &payloads[idx];
+        let (written, rlen) = if (idx % 2) == 0 {
+            let w = init.write_message(payload, init_e, &mut sendbuf)?;
+            let r = resp.read_message(sendbuf.split_at(w).0, &mut recvbuf)?;
+            (w, r)
+        } else {
+            let w = resp.write_message(payload, resp_e, &mut sendbuf)?;
+            let r = init.read_message(sendbuf.split_at(w).0, &mut recvbuf)?;
+            (w, r)
+        };
+        if !bytes_eq(recvbuf.split_at(rlen).0, payload) {
+            return Err(NoiseError::AuthFailed);
+        }
+        let mut ct_vec = Vec::new();
+        append_slice(&mut ct_vec, sendbuf.split_at(written).0);
+        cts.push(ct_vec);
+        idx += 1;
+    }
+
+    let h = init.get_handshake_hash();
+    let mut h_vec = Vec::new();
+    append_slice(&mut h_vec, &h);
+
+    let mut init_t = init.into_transport()?;
+    let mut resp_t = resp.into_transport()?;
+
+    while idx < payloads.len() {
+        let payload = &payloads[idx];
+        let (written, rlen) = if (idx % 2) == 0 {
+            let w = init_t.write_message(payload, &mut sendbuf)?;
+            let r = resp_t.read_message(sendbuf.split_at(w).0, &mut recvbuf)?;
+            (w, r)
+        } else {
+            let w = resp_t.write_message(payload, &mut sendbuf)?;
+            let r = init_t.read_message(sendbuf.split_at(w).0, &mut recvbuf)?;
+            (w, r)
+        };
+        if !bytes_eq(recvbuf.split_at(rlen).0, payload) {
+            return Err(NoiseError::AuthFailed);
+        }
+        let mut ct_vec = Vec::new();
+        append_slice(&mut ct_vec, sendbuf.split_at(written).0);
+        cts.push(ct_vec);
+        idx += 1;
+    }
+
+    Ok((h_vec, cts))
+}
+
+#[total]
+fn parse_suite(name: &[u8]) -> Option<(Pattern, bool)> {
+    // Returns (Pattern, is_blake2s)
+    if bytes_eq(name, b"Noise_NN_25519_ChaChaPoly_SHA256") {
+        Some((Pattern::NN, false))
+    } else if bytes_eq(name, b"Noise_NK_25519_ChaChaPoly_SHA256") {
+        Some((Pattern::NK, false))
+    } else if bytes_eq(name, b"Noise_XX_25519_ChaChaPoly_SHA256") {
+        Some((Pattern::XX, false))
+    } else if bytes_eq(name, b"Noise_IK_25519_ChaChaPoly_SHA256") {
+        Some((Pattern::IK, false))
+    } else if bytes_eq(name, b"Noise_IKpsk2_25519_ChaChaPoly_SHA256") {
+        Some((Pattern::IKpsk2, false))
+    } else if bytes_eq(name, b"Noise_NN_25519_ChaChaPoly_BLAKE2s") {
+        Some((Pattern::NN, true))
+    } else if bytes_eq(name, b"Noise_NK_25519_ChaChaPoly_BLAKE2s") {
+        Some((Pattern::NK, true))
+    } else if bytes_eq(name, b"Noise_XX_25519_ChaChaPoly_BLAKE2s") {
+        Some((Pattern::XX, true))
+    } else if bytes_eq(name, b"Noise_IK_25519_ChaChaPoly_BLAKE2s") {
+        Some((Pattern::IK, true))
+    } else if bytes_eq(name, b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s") {
+        Some((Pattern::IKpsk2, true))
+    } else {
+        None
+    }
+}
+
+#[total]
+fn handle_noise_vector(tokens: &[Vec<u8>]) -> Vec<u8>
+    requires { 13 ≤ length tokens.now }
+{
+    let mut resp = Vec::new();
+    if tokens.len() < 13 {
+        append_slice(&mut resp, b"ERR too_few_tokens");
+        return resp;
+    }
+    let protocol_name = &tokens[1];
+    let (pattern, is_blake2s) = match parse_suite(protocol_name) {
+        Some(v) => v,
+        None => {
+            append_slice(&mut resp, b"ERR unsupported_protocol");
+            return resp;
+        }
+    };
+
+    let init_prologue = match parse_hex_or_dash(&tokens[2]) {
+        Ok(v) => v,
+        Err(()) => {
+            append_slice(&mut resp, b"ERR bad_init_prologue");
+            return resp;
+        }
+    };
+    let resp_prologue = match parse_hex_or_dash(&tokens[3]) {
+        Ok(v) => v,
+        Err(()) => {
+            append_slice(&mut resp, b"ERR bad_resp_prologue");
+            return resp;
+        }
+    };
+    let init_s = match decode_opt_32(&tokens[4]) {
+        Ok(v) => v,
+        Err(()) => {
+            append_slice(&mut resp, b"ERR bad_init_s");
+            return resp;
+        }
+    };
+    let init_e = match decode_opt_32(&tokens[5]) {
+        Ok(v) => v,
+        Err(()) => {
+            append_slice(&mut resp, b"ERR bad_init_e");
+            return resp;
+        }
+    };
+    let init_rs = match decode_opt_32(&tokens[6]) {
+        Ok(v) => v,
+        Err(()) => {
+            append_slice(&mut resp, b"ERR bad_init_rs");
+            return resp;
+        }
+    };
+    let resp_s = match decode_opt_32(&tokens[7]) {
+        Ok(v) => v,
+        Err(()) => {
+            append_slice(&mut resp, b"ERR bad_resp_s");
+            return resp;
+        }
+    };
+    let resp_e = match decode_opt_32(&tokens[8]) {
+        Ok(v) => v,
+        Err(()) => {
+            append_slice(&mut resp, b"ERR bad_resp_e");
+            return resp;
+        }
+    };
+    let resp_rs = match decode_opt_32(&tokens[9]) {
+        Ok(v) => v,
+        Err(()) => {
+            append_slice(&mut resp, b"ERR bad_resp_rs");
+            return resp;
+        }
+    };
+    let init_psk = match decode_first_psk(&tokens[10]) {
+        Ok(v) => v,
+        Err(()) => {
+            append_slice(&mut resp, b"ERR bad_init_psk");
+            return resp;
+        }
+    };
+    let resp_psk = match decode_first_psk(&tokens[11]) {
+        Ok(v) => v,
+        Err(()) => {
+            append_slice(&mut resp, b"ERR bad_resp_psk");
+            return resp;
+        }
+    };
+
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 12;
+    while i < tokens.len() {
+        match parse_hex_or_dash(&tokens[i]) {
+            Ok(p) => payloads.push(p),
+            Err(()) => {
+                append_slice(&mut resp, b"ERR bad_payload");
+                return resp;
+            }
+        }
+        i += 1;
+    }
+
+    let init_keys = HandshakeKeys {
+        s_priv: init_s,
+        rs_pub: init_rs,
+        psk: init_psk,
+    };
+    let resp_keys = HandshakeKeys {
+        s_priv: resp_s,
+        rs_pub: resp_rs,
+        psk: resp_psk,
+    };
+
+    let run_res = if is_blake2s {
+        let init_hs = match init_blake2s_core(
+            protocol_name,
+            pattern,
+            Role::Initiator,
+            &init_prologue,
+            init_keys,
+        ) {
+            Ok(hs) => hs,
+            Err(_) => {
+                append_slice(&mut resp, b"ERR init_failed");
+                return resp;
+            }
+        };
+        let resp_hs = match init_blake2s_core(
+            protocol_name,
+            pattern,
+            Role::Responder,
+            &resp_prologue,
+            resp_keys,
+        ) {
+            Ok(hs) => hs,
+            Err(_) => {
+                append_slice(&mut resp, b"ERR resp_failed");
+                return resp;
+            }
+        };
+        run_noise_pair(init_hs, resp_hs, init_e, resp_e, &payloads)
+    } else {
+        let init_hs = match init_sha256_core(
+            protocol_name,
+            pattern,
+            Role::Initiator,
+            &init_prologue,
+            init_keys,
+        ) {
+            Ok(hs) => hs,
+            Err(_) => {
+                append_slice(&mut resp, b"ERR init_failed");
+                return resp;
+            }
+        };
+        let resp_hs = match init_sha256_core(
+            protocol_name,
+            pattern,
+            Role::Responder,
+            &resp_prologue,
+            resp_keys,
+        ) {
+            Ok(hs) => hs,
+            Err(_) => {
+                append_slice(&mut resp, b"ERR resp_failed");
+                return resp;
+            }
+        };
+        run_noise_pair(init_hs, resp_hs, init_e, resp_e, &payloads)
+    };
+
+    match run_res {
+        Ok((h, cts)) => {
+            append_slice(&mut resp, b"OK ");
+            let h_hex = encode_hex(&h);
+            append_slice(&mut resp, &h_hex);
+            let mut j: usize = 0;
+            while j < cts.len() {
+                resp.push(b' ');
+                let ct_hex = encode_hex(&cts[j]);
+                append_slice(&mut resp, &ct_hex);
+                j += 1;
+            }
+            resp
+        }
+        Err(_) => {
+            append_slice(&mut resp, b"ERR handshake_failed");
+            resp
+        }
+    }
+}
+
+#[total]
+fn process_command(line: &[u8]) -> Option<Vec<u8>> {
+    let tokens = split_tokens(line);
+    if tokens.is_empty() {
+        return Some(Vec::new());
+    }
+    let cmd = &tokens[0];
+    if bytes_eq(cmd, b"QUIT") {
+        return None;
+    }
+
+    let mut resp = Vec::new();
+    if bytes_eq(cmd, b"SHA256") && tokens.len() == 2 {
+        match parse_hex_or_dash(&tokens[1]) {
+            Ok(data) => {
+                let digest = sha256::hash(&data);
+                append_slice(&mut resp, b"OK ");
+                let hex = encode_hex(&digest);
+                append_slice(&mut resp, &hex);
+            }
+            Err(()) => append_slice(&mut resp, b"ERR bad_hex"),
+        }
+    } else if bytes_eq(cmd, b"BLAKE2S") && tokens.len() == 2 {
+        match parse_hex_or_dash(&tokens[1]) {
+            Ok(data) => {
+                let digest = blake2s::hash(&data);
+                append_slice(&mut resp, b"OK ");
+                let hex = encode_hex(&digest);
+                append_slice(&mut resp, &hex);
+            }
+            Err(()) => append_slice(&mut resp, b"ERR bad_hex"),
+        }
+    } else if bytes_eq(cmd, b"X25519") && tokens.len() == 3 {
+        match (decode_hex_32(&tokens[1]), decode_hex_32(&tokens[2])) {
+            (Ok(k), Ok(u)) => {
+                let shared = x25519::x25519_raw(&k, &u);
+                append_slice(&mut resp, b"OK ");
+                let hex = encode_hex(&shared);
+                append_slice(&mut resp, &hex);
+            }
+            _ => append_slice(&mut resp, b"ERR bad_args"),
+        }
+    } else if bytes_eq(cmd, b"CHACHAPOLY_ENCRYPT") && tokens.len() == 5 {
+        match (
+            decode_hex_32(&tokens[1]),
+            decode_hex_12(&tokens[2]),
+            parse_hex_or_dash(&tokens[3]),
+            parse_hex_or_dash(&tokens[4]),
+        ) {
+            (Ok(k), Ok(n), Ok(aad), Ok(pt)) => match chachapoly_encrypt_raw(&k, &n, &aad, &pt) {
+                Ok(ct) => {
+                    append_slice(&mut resp, b"OK ");
+                    let hex = encode_hex(&ct);
+                    append_slice(&mut resp, &hex);
+                }
+                Err(()) => append_slice(&mut resp, b"ERR message_too_long"),
+            },
+            _ => append_slice(&mut resp, b"ERR invalid_args"),
+        }
+    } else if bytes_eq(cmd, b"CHACHAPOLY_DECRYPT") && tokens.len() == 5 {
+        match (
+            decode_hex_32(&tokens[1]),
+            decode_hex_12(&tokens[2]),
+            parse_hex_or_dash(&tokens[3]),
+            parse_hex_or_dash(&tokens[4]),
+        ) {
+            (Ok(k), Ok(n), Ok(aad), Ok(ct)) => match chachapoly_decrypt_raw(&k, &n, &aad, &ct) {
+                Ok(pt) => {
+                    if pt.is_empty() {
+                        append_slice(&mut resp, b"OK -");
+                    } else {
+                        append_slice(&mut resp, b"OK ");
+                        let hex = encode_hex(&pt);
+                        append_slice(&mut resp, &hex);
+                    }
+                }
+                Err(()) => append_slice(&mut resp, b"ERR auth_failed"),
+            },
+            _ => append_slice(&mut resp, b"ERR invalid_args"),
+        }
+    } else if bytes_eq(cmd, b"NOISE_VECTOR") && tokens.len() >= 13 {
+        resp = handle_noise_vector(&tokens);
+    } else {
+        append_slice(&mut resp, b"ERR unknown_command");
+    }
+    Some(resp)
+}
+
+#[never_panics]
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno> {
+    while bytes.len() > 0 {
+        let written = io::write(STDOUT_FD, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut read_buf = [0u8; 4096];
+    let mut line_buf: Vec<u8> = Vec::new();
+
+    loop {
+        let count = match io::read(STDIN_FD, &mut read_buf) {
+            Ok(n) => n,
+            Err(_) => return 1,
+        };
+        if count == 0 {
+            if !line_buf.is_empty() {
+                match process_command(&line_buf) {
+                    None => return 0,
+                    Some(mut resp) => {
+                        if !resp.is_empty() {
+                            resp.push(b'\n');
+                            if write_all(&resp).is_err() {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        let mut i: usize = 0;
+        while i < count {
+            let b = read_buf[i];
+            if b == b'\n' {
+                match process_command(&line_buf) {
+                    None => return 0,
+                    Some(mut resp) => {
+                        if !resp.is_empty() {
+                            resp.push(b'\n');
+                            if write_all(&resp).is_err() {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                line_buf.clear();
+            } else {
+                line_buf.push(b);
+            }
+            i += 1;
+        }
+    }
+}

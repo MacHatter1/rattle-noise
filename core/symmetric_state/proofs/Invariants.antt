@@ -1,0 +1,18 @@
+-- Copyright 2026 rattle-noise contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.symmetric_state.crate.given use impl-SymmetricState-initialize_symmetric-given
+from RattleGenerated.Prelude use length, ℕ, ◌-◌, ◌≡◌, ◌≤◌
+from native.List use take
+
+abbrev pub impl-SymmetricState-initialize_symmetric {𝓁} :
+    (g : _) → impl-SymmetricState-initialize_symmetric-given {𝓁, _} g
+impl-SymmetricState-initialize_symmetric _ = record {
+  loop-i = λ now.
+    (now.i ≤ length now.protocol_name.now)
+    × (take now.i now.buf ≡ take now.i now.protocol_name.now);
+  loop-i-measure = λ now. length now.protocol_name - now.i;
+}

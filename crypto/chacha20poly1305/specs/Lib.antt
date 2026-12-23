@@ -1,0 +1,198 @@
+-- Copyright 2026 rattle-noise contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mathematical specification for RFC 8439 ChaCha20-Poly1305 and Noise §12.2 REKEY.
+-- Self-contained pure AnTT specification (verifiable with `toolchain/antt.sh`).
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from native.Bits use bit_xor_self, bit_xor_assoc, bit_xor-zero
+from native.Bool use eqb
+from native.List use get_or, length, replicate, set, take, drop
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ---- 32-bit word arithmetic
+
+abbrev pub u32_mod : ℕ
+u32_mod = 4294967296
+
+abbrev pub u32_add : ℕ → ℕ → ℕ
+u32_add a b = (a + b) % u32_mod
+
+abbrev pub rotl32 : ℕ → ℕ → ℕ
+rotl32 x k = bit_or ((x * 2 ^ k) % u32_mod) (x / 2 ^ (32 - k))
+
+-- ---- Byte serialization helpers
+
+abbrev pub le32_to_bytes : ℕ → List ℕ
+le32_to_bytes w =
+  [ w % 256, (w / 256) % 256, (w / 65536) % 256, (w / 16777216) % 256 ]
+
+abbrev pub le64_to_bytes : ℕ → List ℕ
+le64_to_bytes n =
+  le32_to_bytes (n % u32_mod) ++ le32_to_bytes (n / u32_mod)
+
+abbrev pub load_le_u32 : List ℕ → ℕ → ℕ
+load_le_u32 xs off =
+  get_or xs off 0
+  + get_or xs (off + 1) 0 * 256
+  + get_or xs (off + 2) 0 * 65536
+  + get_or xs (off + 3) 0 * 16777216
+
+abbrev pub noise_nonce : ℕ → List ℕ
+noise_nonce n = [ 0, 0, 0, 0 ] ++ le64_to_bytes n
+
+-- ---- Constant-time 16-byte equality
+
+abbrev pub ct_diff_loop : ℕ → List ℕ → List ℕ → ℕ → ℕ
+ct_diff_loop zero _ _ acc = acc
+ct_diff_loop (suc k) a b acc =
+  ct_diff_loop k a b (bit_or acc (bit_xor (get_or a k 0) (get_or b k 0)))
+
+abbrev pub ct_eq_16 : List ℕ → List ℕ → Bool
+ct_eq_16 a b = eqb (ct_diff_loop 16 a b 0) 0
+
+-- ---- ChaCha20 (RFC 8439 §2.1 - §2.4)
+
+abbrev pub quarter_round : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+quarter_round st a b c d =
+  let a1 = u32_add (get_or st a 0) (get_or st b 0) in
+  let d1 = rotl32 (bit_xor (get_or st d 0) a1) 16 in
+  let c1 = u32_add (get_or st c 0) d1 in
+  let b1 = rotl32 (bit_xor (get_or st b 0) c1) 12 in
+  let a2 = u32_add a1 b1 in
+  let d2 = rotl32 (bit_xor d1 a2) 8 in
+  let c2 = u32_add c1 d2 in
+  let b2 = rotl32 (bit_xor b1 c2) 7 in
+  set (set (set (set st a a2) b b2) c c2) d d2
+
+abbrev pub double_round : List ℕ → List ℕ
+double_round st =
+  let s1 = quarter_round st 0 4 8 12 in
+  let s2 = quarter_round s1 1 5 9 13 in
+  let s3 = quarter_round s2 2 6 10 14 in
+  let s4 = quarter_round s3 3 7 11 15 in
+  let s5 = quarter_round s4 0 5 10 15 in
+  let s6 = quarter_round s5 1 6 11 12 in
+  let s7 = quarter_round s6 2 7 8 13 in
+  quarter_round s7 3 4 9 14
+
+abbrev pub chacha20_rounds : ℕ → List ℕ → List ℕ
+chacha20_rounds zero st = st
+chacha20_rounds (suc n) st = chacha20_rounds n (double_round st)
+
+abbrev pub add_states_bytes : ℕ → List ℕ → List ℕ → List ℕ
+add_states_bytes zero _ _ = []
+add_states_bytes (suc k) w init =
+  add_states_bytes k w init ++ le32_to_bytes (u32_add (get_or w k 0) (get_or init k 0))
+
+abbrev pub chacha20_block : List ℕ → ℕ → List ℕ → List ℕ
+chacha20_block key counter nonce =
+  let init =
+    [ 1634760805, 857760878, 2036477234, 1797285236
+    , load_le_u32 key 0, load_le_u32 key 4, load_le_u32 key 8, load_le_u32 key 12
+    , load_le_u32 key 16, load_le_u32 key 20, load_le_u32 key 24, load_le_u32 key 28
+    , counter % u32_mod
+    , load_le_u32 nonce 0, load_le_u32 nonce 4, load_le_u32 nonce 8
+    ] in
+  let worked = chacha20_rounds 10 init in
+  add_states_bytes 16 worked init
+
+abbrev pub xor_bytes : List ℕ → List ℕ → List ℕ
+xor_bytes [] _ = []
+xor_bytes (_ ∷ _) [] = []
+xor_bytes (x ∷ xs) (y ∷ ys) = bit_xor x y ∷ xor_bytes xs ys
+
+abbrev pub chacha20_xor_fuel : ℕ → List ℕ → ℕ → List ℕ → List ℕ → List ℕ
+chacha20_xor_fuel zero _ _ _ _ = []
+chacha20_xor_fuel (suc fuel) key counter nonce [] = []
+chacha20_xor_fuel (suc fuel) key counter nonce input =
+  let ks = chacha20_block key counter nonce in
+  xor_bytes (take 64 input) ks
+  ++ chacha20_xor_fuel fuel key (u32_add counter 1) nonce (drop 64 input)
+
+abbrev pub chacha20_xor : List ℕ → ℕ → List ℕ → List ℕ → List ℕ
+chacha20_xor key counter nonce input =
+  chacha20_xor_fuel (length input) key counter nonce input
+
+-- ---- Poly1305 (RFC 8439 §2.5 & §2.8)
+
+abbrev pub poly_p : ℕ
+poly_p = 2 ^ 130 - 5
+
+abbrev pub le_bytes_to_nat : List ℕ → ℕ
+le_bytes_to_nat [] = 0
+le_bytes_to_nat (b ∷ bs) = b + 256 * le_bytes_to_nat bs
+
+abbrev pub poly_clamp_r : ℕ → ℕ
+poly_clamp_r r = bit_and r 21267647620597763993911028882763415551
+
+abbrev pub poly_pad16 : List ℕ → List ℕ
+poly_pad16 xs =
+  let rem = length xs % 16 in
+  cond (eqb rem 0) xs (xs ++ replicate (16 - rem) 0)
+
+abbrev pub poly_blocks_fuel : ℕ → ℕ → ℕ → List ℕ → ℕ
+poly_blocks_fuel zero _ acc _ = acc
+poly_blocks_fuel (suc fuel) r acc [] = acc
+poly_blocks_fuel (suc fuel) r acc msg =
+  let blk = take 16 msg in
+  let n = le_bytes_to_nat blk + 2 ^ (8 * length blk) in
+  let acc' = ((acc + n) * r) % poly_p in
+  poly_blocks_fuel fuel r acc' (drop 16 msg)
+
+abbrev pub nat_to_le16 : ℕ → List ℕ
+nat_to_le16 n =
+  le64_to_bytes (n % 2 ^ 64) ++ le64_to_bytes ((n / 2 ^ 64) % 2 ^ 64)
+
+abbrev pub poly1305_aead_mac : List ℕ → List ℕ → List ℕ → List ℕ
+poly1305_aead_mac otk ad ct =
+  let r = poly_clamp_r (le_bytes_to_nat (take 16 otk)) in
+  let s = le_bytes_to_nat (take 16 (drop 16 otk)) in
+  let mac_data =
+    poly_pad16 ad ++ poly_pad16 ct
+    ++ le64_to_bytes (length ad) ++ le64_to_bytes (length ct) in
+  let acc = poly_blocks_fuel (length mac_data) r 0 mac_data in
+  nat_to_le16 ((acc + s) % 2 ^ 128)
+
+-- ---- AEAD & Noise REKEY
+
+abbrev pub aead_encrypt : List ℕ → ℕ → List ℕ → List ℕ → List ℕ
+aead_encrypt key nonce ad pt =
+  let n12 = noise_nonce nonce in
+  let otk = take 32 (chacha20_block key 0 n12) in
+  let ct = chacha20_xor key 1 n12 pt in
+  let tag = poly1305_aead_mac otk ad ct in
+  ct ++ tag
+
+abbrev pub rekey : List ℕ → List ℕ
+rekey key =
+  take 32 (chacha20_block key 1 (noise_nonce 18446744073709551615))
+
+-- ---- Verified Algebraic Lemmas
+
+-- XOR with the same keystream is an involution (core of AEAD round-trip).
+pub xor_bytes_involution : (xs ks : List ℕ) → length xs ≤ length ks → xor_bytes (xor_bytes xs ks) ks ≡ xs
+xor_bytes_involution [] _ _ = refl
+xor_bytes_involution (_ ∷ _) [] h = absurd omega
+xor_bytes_involution (x ∷ xs) (k ∷ ks) h =
+  let head : bit_xor (bit_xor x k) k ≡ x =
+    bit_xor_assoc x k k ∙ ap (bit_xor x) (bit_xor_self k) ∙ bit_xor-zero x in
+  let tail : xor_bytes (xor_bytes xs ks) ks ≡ xs = xor_bytes_involution xs ks omega in
+  ap (λ a. a ∷ xor_bytes (xor_bytes xs ks) ks) head ∙ ap (λ t. x ∷ t) tail
+
+-- Noise nonce always has length 12.
+pub noise_nonce_len : (n : ℕ) → length (noise_nonce n) ≡ 12
+noise_nonce_len n = refl
+
+-- Constant-time 16-byte equality is reflexive.
+pub ct_diff_loop_self : (k : ℕ) (a : List ℕ) → ct_diff_loop k a a 0 ≡ 0
+ct_diff_loop_self zero _ = refl
+ct_diff_loop_self (suc k) a =
+  let step : bit_or 0 (bit_xor (get_or a k 0) (get_or a k 0)) ≡ 0 =
+    ap (bit_or 0) (bit_xor_self (get_or a k 0)) in
+  ap (ct_diff_loop k a a) step ∙ ct_diff_loop_self k a
+
+pub ct_eq_16_refl : (a : List ℕ) → ct_eq_16 a a ≡ true
+ct_eq_16_refl a = ap (λ x. eqb x 0) (ct_diff_loop_self 16 a)

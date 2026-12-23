@@ -1,0 +1,847 @@
+// Copyright 2026 rattle-noise contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Noise Protocol Framework (Rev. 34) §5.3 / §7 / §9 `HandshakeState`,
+//! compile-time typestate wrappers (`HandshakeWrite`, `HandshakeRead`, `HandshakeDone`),
+//! post-split `TransportState`, and concrete 6-suite instantiations.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+pub mod patterns;
+pub mod suites;
+pub mod transport;
+
+use core::marker::PhantomData;
+use patterns::{
+    has_responder_pre_s, is_psk_mode, message_tokens, num_messages, step_is_write, HandshakeKeys,
+    Pattern, PatternIK, PatternIKpsk2, PatternNK, PatternNN, PatternXX, Role, RoleInitiator,
+    RoleResponder, Step0, Step1, Step2, Step3, Token,
+};
+use symmetric_state::SymmetricState;
+use traits::{copy_bytes, Cipher, Dh, Hash, NoiseError, DHLEN, MAX_MESSAGE_LEN, TAGLEN};
+use transport::TransportState;
+
+/// Internal Noise §5.3 `HandshakeState` parameterized over `(C, H, D)`.
+///
+/// All mutations in `write_message` and `read_message` execute on a stack-allocated
+/// staging copy and commit atomically only on `Ok(_)`.
+pub struct HandshakeCore<C: Cipher, H: Hash, D: Dh> {
+    ss: SymmetricState<C, H>,
+    pattern: Pattern,
+    role: Role,
+    step: usize,
+    s: Option<([u8; 32], [u8; 32])>,
+    e: Option<([u8; 32], [u8; 32])>,
+    rs: Option<[u8; 32]>,
+    re: Option<[u8; 32]>,
+    psk: Option<[u8; 32]>,
+    _dh: PhantomData<D>,
+}
+
+impl<C: Cipher, H: Hash, D: Dh> Copy for HandshakeCore<C, H, D> {}
+
+impl<C: Cipher, H: Hash, D: Dh> Clone for HandshakeCore<C, H, D> {
+    #[total]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh> HandshakeCore<C, H, D> {
+    /// Noise §5.3 `Initialize(handshake_pattern, initiator, prologue, s, e, rs, re)`:
+    ///
+    /// 1. `InitializeSymmetric(protocol_name)`
+    /// 2. `MixHash(prologue)` (unconditional, even if `prologue` is empty)
+    /// 3. Validate required static keys and PSK for `(pattern, role)`
+    /// 4. Mix pre-message responder static public key for `NK`, `IK`, `IKpsk2`
+    #[total]
+    pub fn initialize(
+        protocol_name: &[u8],
+        pattern: Pattern,
+        role: Role,
+        prologue: &[u8],
+        keys: HandshakeKeys,
+    ) -> Result<Self, NoiseError> {
+        let mut ss = SymmetricState::<C, H>::initialize_symmetric(protocol_name);
+        ss.mix_hash(prologue);
+
+        let s_pair = match keys.s_priv {
+            Some(priv_key) => Some((priv_key, D::derive_public(&priv_key))),
+            None => None,
+        };
+
+        // Validate required keys per pattern and role.
+        match pattern {
+            Pattern::NN => {}
+            Pattern::NK => match role {
+                Role::Initiator => {
+                    if keys.rs_pub.is_none() {
+                        return Err(NoiseError::MissingKey);
+                    }
+                }
+                Role::Responder => {
+                    if s_pair.is_none() {
+                        return Err(NoiseError::MissingKey);
+                    }
+                }
+            },
+            Pattern::XX => {
+                if s_pair.is_none() {
+                    return Err(NoiseError::MissingKey);
+                }
+            }
+            Pattern::IK => match role {
+                Role::Initiator => {
+                    if s_pair.is_none() || keys.rs_pub.is_none() {
+                        return Err(NoiseError::MissingKey);
+                    }
+                }
+                Role::Responder => {
+                    if s_pair.is_none() {
+                        return Err(NoiseError::MissingKey);
+                    }
+                }
+            },
+            Pattern::IKpsk2 => {
+                if keys.psk.is_none() {
+                    return Err(NoiseError::MissingKey);
+                }
+                match role {
+                    Role::Initiator => {
+                        if s_pair.is_none() || keys.rs_pub.is_none() {
+                            return Err(NoiseError::MissingKey);
+                        }
+                    }
+                    Role::Responder => {
+                        if s_pair.is_none() {
+                            return Err(NoiseError::MissingKey);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mix pre-message `<- s` for NK, IK, IKpsk2.
+        if has_responder_pre_s(pattern) {
+            match role {
+                Role::Initiator => match keys.rs_pub {
+                    Some(rs) => ss.mix_hash(&rs),
+                    None => return Err(NoiseError::MissingKey),
+                },
+                Role::Responder => match s_pair {
+                    Some((_, s_pub)) => ss.mix_hash(&s_pub),
+                    None => return Err(NoiseError::MissingKey),
+                },
+            }
+        }
+
+        Ok(HandshakeCore {
+            ss: ss,
+            pattern: pattern,
+            role: role,
+            step: 0,
+            s: s_pair,
+            e: None,
+            rs: keys.rs_pub,
+            re: None,
+            psk: keys.psk,
+            _dh: PhantomData,
+        })
+    }
+
+    /// Returns `true` iff all handshake messages have been processed.
+    #[total]
+    pub fn is_finished(&self) -> bool {
+        self.step >= num_messages(self.pattern)
+    }
+
+    /// Returns the current handshake step index.
+    #[total]
+    pub fn step(&self) -> usize {
+        self.step
+    }
+
+    /// Returns the current remote static public key, if known.
+    #[total]
+    pub fn remote_static(&self) -> Option<[u8; 32]> {
+        self.rs
+    }
+
+    /// Returns the current handshake hash `h`.
+    #[total]
+    pub fn get_handshake_hash(&self) -> [u8; 32] {
+        self.ss.get_handshake_hash()
+    }
+
+    /// Noise §5.3 / §9.2 `WriteMessage(payload, message_buffer)`.
+    ///
+    /// Executes on a local staging copy and commits atomically only on `Ok(_)`.
+    #[total]
+    pub fn write_message(
+        &mut self,
+        payload: &[u8],
+        ephemeral_priv: Option<[u8; 32]>,
+        out: &mut [u8],
+    ) -> Result<usize, NoiseError>
+        ensures {
+            elim result [
+                Err _ ↦ self.new ≡ self.old
+                | Ok _ ↦ self.new.step ≡ self.old.step + 1
+            ]
+        }
+    {
+        let total_msgs = num_messages(self.pattern);
+        if self.step >= total_msgs || !step_is_write(self.role, self.step) {
+            return Err(NoiseError::InvalidPatternState);
+        }
+
+        let mut next = *self;
+        let tok_list = message_tokens(next.pattern, next.step);
+        let psk_mode = is_psk_mode(next.pattern);
+        let mut offset: usize = 0;
+
+        let mut i: usize = 0;
+        while i < tok_list.len {
+            let tok = tok_list.tokens[i];
+            match tok {
+                Token::E => {
+                    let e_priv = match ephemeral_priv {
+                        Some(k) => k,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    if offset + DHLEN > MAX_MESSAGE_LEN {
+                        return Err(NoiseError::MessageTooLong);
+                    }
+                    if offset + DHLEN > out.len() {
+                        return Err(NoiseError::BufferTooSmall);
+                    }
+                    let e_pub = D::derive_public(&e_priv);
+                    next.e = Some((e_priv, e_pub));
+                    let (_, rest) = out.split_at_mut(offset);
+                    copy_bytes(&e_pub, rest);
+                    offset += DHLEN;
+                    next.ss.mix_hash(&e_pub);
+                    if psk_mode {
+                        next.ss.mix_key(&e_pub);
+                    }
+                }
+                Token::S => {
+                    let s_pub = match next.s {
+                        Some((_, pk)) => pk,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    let slen = if next.ss.has_key() { DHLEN + TAGLEN } else { DHLEN };
+                    if offset + slen > MAX_MESSAGE_LEN {
+                        return Err(NoiseError::MessageTooLong);
+                    }
+                    if offset + slen > out.len() {
+                        return Err(NoiseError::BufferTooSmall);
+                    }
+                    let (_, rest) = out.split_at_mut(offset);
+                    let written = next.ss.encrypt_and_hash(&s_pub, rest)?;
+                    offset += written;
+                }
+                Token::Ee => {
+                    let e_priv = match next.e {
+                        Some((sk, _)) => sk,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    let re = match next.re {
+                        Some(pk) => pk,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    let dh_out = D::dh(&e_priv, &re)?;
+                    next.ss.mix_key(&dh_out);
+                }
+                Token::Es => {
+                    let dh_out = match next.role {
+                        Role::Initiator => {
+                            let e_priv = match next.e {
+                                Some((sk, _)) => sk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            let rs = match next.rs {
+                                Some(pk) => pk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            D::dh(&e_priv, &rs)?
+                        }
+                        Role::Responder => {
+                            let s_priv = match next.s {
+                                Some((sk, _)) => sk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            let re = match next.re {
+                                Some(pk) => pk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            D::dh(&s_priv, &re)?
+                        }
+                    };
+                    next.ss.mix_key(&dh_out);
+                }
+                Token::Se => {
+                    let dh_out = match next.role {
+                        Role::Initiator => {
+                            let s_priv = match next.s {
+                                Some((sk, _)) => sk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            let re = match next.re {
+                                Some(pk) => pk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            D::dh(&s_priv, &re)?
+                        }
+                        Role::Responder => {
+                            let e_priv = match next.e {
+                                Some((sk, _)) => sk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            let rs = match next.rs {
+                                Some(pk) => pk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            D::dh(&e_priv, &rs)?
+                        }
+                    };
+                    next.ss.mix_key(&dh_out);
+                }
+                Token::Ss => {
+                    let s_priv = match next.s {
+                        Some((sk, _)) => sk,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    let rs = match next.rs {
+                        Some(pk) => pk,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    let dh_out = D::dh(&s_priv, &rs)?;
+                    next.ss.mix_key(&dh_out);
+                }
+                Token::Psk => {
+                    let psk_val = match next.psk {
+                        Some(p) => p,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    next.ss.mix_key_and_hash(&psk_val);
+                }
+            }
+            i += 1;
+        }
+
+        let payload_overhead = if next.ss.has_key() { TAGLEN } else { 0 };
+        if payload.len() > MAX_MESSAGE_LEN - offset - payload_overhead {
+            return Err(NoiseError::MessageTooLong);
+        }
+        let payload_wire_len = payload.len() + payload_overhead;
+        if offset + payload_wire_len > out.len() {
+            return Err(NoiseError::BufferTooSmall);
+        }
+
+        let (_, rest) = out.split_at_mut(offset);
+        let written = next.ss.encrypt_and_hash(payload, rest)?;
+        offset += written;
+        next.step += 1;
+
+        *self = next;
+        Ok(offset)
+    }
+
+    /// Noise §5.3 / §9.2 `ReadMessage(message, payload_buffer)`.
+    ///
+    /// Executes on a local staging copy and commits atomically only on `Ok(_)`.
+    /// Any length, DH, or AEAD authentication failure leaves `self` bit-for-bit unchanged.
+    #[total]
+    pub fn read_message(
+        &mut self,
+        message: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, NoiseError>
+        ensures {
+            elim result [
+                Err _ ↦ self.new ≡ self.old
+                | Ok _ ↦ self.new.step ≡ self.old.step + 1
+            ]
+        }
+    {
+        if message.len() > MAX_MESSAGE_LEN {
+            return Err(NoiseError::MessageTooLong);
+        }
+        let total_msgs = num_messages(self.pattern);
+        if self.step >= total_msgs || step_is_write(self.role, self.step) {
+            return Err(NoiseError::InvalidPatternState);
+        }
+
+        let mut next = *self;
+        let tok_list = message_tokens(next.pattern, next.step);
+        let psk_mode = is_psk_mode(next.pattern);
+        let mut offset: usize = 0;
+
+        let mut i: usize = 0;
+        while i < tok_list.len {
+            let tok = tok_list.tokens[i];
+            match tok {
+                Token::E => {
+                    if message.len() - offset < DHLEN {
+                        return Err(NoiseError::MessageTooShort);
+                    }
+                    let mut re = [0u8; 32];
+                    let mut j: usize = 0;
+                    while j < DHLEN {
+                        re[j] = message[offset + j];
+                        j += 1;
+                    }
+                    offset += DHLEN;
+                    next.re = Some(re);
+                    next.ss.mix_hash(&re);
+                    if psk_mode {
+                        next.ss.mix_key(&re);
+                    }
+                }
+                Token::S => {
+                    let slen = if next.ss.has_key() { DHLEN + TAGLEN } else { DHLEN };
+                    if message.len() - offset < slen {
+                        return Err(NoiseError::MessageTooShort);
+                    }
+                    let (_, after_off) = message.split_at(offset);
+                    let (s_ct, _) = after_off.split_at(slen);
+                    let mut rs_buf = [0u8; 32];
+                    let _ = next.ss.decrypt_and_hash(s_ct, &mut rs_buf)?;
+                    offset += slen;
+                    next.rs = Some(rs_buf);
+                }
+                Token::Ee => {
+                    let e_priv = match next.e {
+                        Some((sk, _)) => sk,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    let re = match next.re {
+                        Some(pk) => pk,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    let dh_out = D::dh(&e_priv, &re)?;
+                    next.ss.mix_key(&dh_out);
+                }
+                Token::Es => {
+                    let dh_out = match next.role {
+                        Role::Initiator => {
+                            let e_priv = match next.e {
+                                Some((sk, _)) => sk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            let rs = match next.rs {
+                                Some(pk) => pk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            D::dh(&e_priv, &rs)?
+                        }
+                        Role::Responder => {
+                            let s_priv = match next.s {
+                                Some((sk, _)) => sk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            let re = match next.re {
+                                Some(pk) => pk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            D::dh(&s_priv, &re)?
+                        }
+                    };
+                    next.ss.mix_key(&dh_out);
+                }
+                Token::Se => {
+                    let dh_out = match next.role {
+                        Role::Initiator => {
+                            let s_priv = match next.s {
+                                Some((sk, _)) => sk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            let re = match next.re {
+                                Some(pk) => pk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            D::dh(&s_priv, &re)?
+                        }
+                        Role::Responder => {
+                            let e_priv = match next.e {
+                                Some((sk, _)) => sk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            let rs = match next.rs {
+                                Some(pk) => pk,
+                                None => return Err(NoiseError::MissingKey),
+                            };
+                            D::dh(&e_priv, &rs)?
+                        }
+                    };
+                    next.ss.mix_key(&dh_out);
+                }
+                Token::Ss => {
+                    let s_priv = match next.s {
+                        Some((sk, _)) => sk,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    let rs = match next.rs {
+                        Some(pk) => pk,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    let dh_out = D::dh(&s_priv, &rs)?;
+                    next.ss.mix_key(&dh_out);
+                }
+                Token::Psk => {
+                    let psk_val = match next.psk {
+                        Some(p) => p,
+                        None => return Err(NoiseError::MissingKey),
+                    };
+                    next.ss.mix_key_and_hash(&psk_val);
+                }
+            }
+            i += 1;
+        }
+
+        let (_, rem) = message.split_at(offset);
+        let written = next.ss.decrypt_and_hash(rem, out)?;
+        next.step += 1;
+
+        *self = next;
+        Ok(written)
+    }
+
+    /// Consumes a completed `HandshakeCore` by value and splits into `TransportState<C>`.
+    #[total]
+    pub fn into_transport(self) -> Result<TransportState<C>, NoiseError> {
+        if self.step < num_messages(self.pattern) {
+            return Err(NoiseError::InvalidPatternState);
+        }
+        let (c1, c2, h) = self.ss.split();
+        match self.role {
+            Role::Initiator => Ok(TransportState::from_split(c1, c2, h)),
+            Role::Responder => Ok(TransportState::from_split(c2, c1, h)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linear Typestate API: Compile-time Turn-Order & Post-Split Non-Reuse (VO-2)
+// ---------------------------------------------------------------------------
+
+/// Linear handshake state whose ONLY legal operation is writing the next message.
+#[derive(Drop)]
+pub struct HandshakeWrite<C: Cipher, H: Hash, D: Dh, P, R, S> {
+    core: HandshakeCore<C, H, D>,
+    _markers: PhantomData<(P, R, S)>,
+}
+
+/// Linear handshake state whose ONLY legal operation is reading the next message.
+#[derive(Drop)]
+pub struct HandshakeRead<C: Cipher, H: Hash, D: Dh, P, R, S> {
+    core: HandshakeCore<C, H, D>,
+    _markers: PhantomData<(P, R, S)>,
+}
+
+/// Linear completed handshake state whose ONLY legal operation is `into_transport(self)`.
+/// Consuming `self` by move makes post-split handshake reuse unrepresentable at compile time.
+#[derive(Drop)]
+pub struct HandshakeDone<C: Cipher, H: Hash, D: Dh, R> {
+    core: HandshakeCore<C, H, D>,
+    _role: PhantomData<R>,
+}
+
+impl<C: Cipher, H: Hash, D: Dh, R> HandshakeDone<C, H, D, R> {
+    /// Returns the 32-byte final handshake hash `h`.
+    #[total]
+    pub fn handshake_hash(&self) -> [u8; 32] {
+        self.core.get_handshake_hash()
+    }
+
+    /// Returns the authenticated remote static public key, if any.
+    #[total]
+    pub fn remote_static(&self) -> Option<[u8; 32]> {
+        self.core.remote_static()
+    }
+
+    /// Consumes `HandshakeDone` by value, producing `TransportState<C>`.
+    #[total]
+    pub fn into_transport(self) -> TransportState<C> {
+        let (c1, c2, h) = self.core.ss.split();
+        match self.core.role {
+            Role::Initiator => TransportState::from_split(c1, c2, h),
+            Role::Responder => TransportState::from_split(c2, c1, h),
+        }
+    }
+}
+
+// Typestate transitions for 2-message patterns (NN, NK, IK, IKpsk2)
+impl<C: Cipher, H: Hash, D: Dh, P> HandshakeWrite<C, H, D, P, RoleInitiator, Step0> {
+    #[total]
+    pub fn write_msg1(
+        mut self,
+        payload: &[u8],
+        ephemeral_priv: [u8; 32],
+        out: &mut [u8],
+    ) -> Result<(HandshakeRead<C, H, D, P, RoleInitiator, Step1>, usize), (Self, NoiseError)> {
+        match self.core.write_message(payload, Some(ephemeral_priv), out) {
+            Ok(n) => Ok((
+                HandshakeRead {
+                    core: self.core,
+                    _markers: PhantomData,
+                },
+                n,
+            )),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh, P> HandshakeRead<C, H, D, P, RoleResponder, Step0> {
+    #[total]
+    pub fn read_msg1(
+        mut self,
+        message: &[u8],
+        out: &mut [u8],
+    ) -> Result<(HandshakeWrite<C, H, D, P, RoleResponder, Step1>, usize), (Self, NoiseError)> {
+        match self.core.read_message(message, out) {
+            Ok(n) => Ok((
+                HandshakeWrite {
+                    core: self.core,
+                    _markers: PhantomData,
+                },
+                n,
+            )),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+// XX 3-message transitions (Step1 -> Step2 -> HandshakeDone)
+impl<C: Cipher, H: Hash, D: Dh> HandshakeRead<C, H, D, PatternXX, RoleInitiator, Step1> {
+    #[total]
+    pub fn read_msg2(
+        mut self,
+        message: &[u8],
+        out: &mut [u8],
+    ) -> Result<(HandshakeWrite<C, H, D, PatternXX, RoleInitiator, Step2>, usize), (Self, NoiseError)>
+    {
+        match self.core.read_message(message, out) {
+            Ok(n) => Ok((
+                HandshakeWrite {
+                    core: self.core,
+                    _markers: PhantomData,
+                },
+                n,
+            )),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh> HandshakeWrite<C, H, D, PatternXX, RoleInitiator, Step2> {
+    #[total]
+    pub fn write_msg3(
+        mut self,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<(HandshakeDone<C, H, D, RoleInitiator>, usize), (Self, NoiseError)> {
+        match self.core.write_message(payload, None, out) {
+            Ok(n) => Ok((
+                HandshakeDone {
+                    core: self.core,
+                    _role: PhantomData,
+                },
+                n,
+            )),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh> HandshakeWrite<C, H, D, PatternXX, RoleResponder, Step1> {
+    #[total]
+    pub fn write_msg2(
+        mut self,
+        payload: &[u8],
+        ephemeral_priv: [u8; 32],
+        out: &mut [u8],
+    ) -> Result<(HandshakeRead<C, H, D, PatternXX, RoleResponder, Step2>, usize), (Self, NoiseError)>
+    {
+        match self.core.write_message(payload, Some(ephemeral_priv), out) {
+            Ok(n) => Ok((
+                HandshakeRead {
+                    core: self.core,
+                    _markers: PhantomData,
+                },
+                n,
+            )),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh> HandshakeRead<C, H, D, PatternXX, RoleResponder, Step2> {
+    #[total]
+    pub fn read_msg3(
+        mut self,
+        message: &[u8],
+        out: &mut [u8],
+    ) -> Result<(HandshakeDone<C, H, D, RoleResponder>, usize), (Self, NoiseError)> {
+        match self.core.read_message(message, out) {
+            Ok(n) => Ok((
+                HandshakeDone {
+                    core: self.core,
+                    _role: PhantomData,
+                },
+                n,
+            )),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+// 2-message completion transitions for NN, NK, IK, IKpsk2
+impl<C: Cipher, H: Hash, D: Dh> HandshakeRead<C, H, D, PatternNN, RoleInitiator, Step1> {
+    #[total]
+    pub fn read_msg2_done(
+        mut self,
+        message: &[u8],
+        out: &mut [u8],
+    ) -> Result<(HandshakeDone<C, H, D, RoleInitiator>, usize), (Self, NoiseError)> {
+        match self.core.read_message(message, out) {
+            Ok(n) => Ok((HandshakeDone { core: self.core, _role: PhantomData }, n)),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh> HandshakeWrite<C, H, D, PatternNN, RoleResponder, Step1> {
+    #[total]
+    pub fn write_msg2_done(
+        mut self,
+        payload: &[u8],
+        ephemeral_priv: [u8; 32],
+        out: &mut [u8],
+    ) -> Result<(HandshakeDone<C, H, D, RoleResponder>, usize), (Self, NoiseError)> {
+        match self.core.write_message(payload, Some(ephemeral_priv), out) {
+            Ok(n) => Ok((HandshakeDone { core: self.core, _role: PhantomData }, n)),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh> HandshakeRead<C, H, D, PatternNK, RoleInitiator, Step1> {
+    #[total]
+    pub fn read_msg2_done(
+        mut self,
+        message: &[u8],
+        out: &mut [u8],
+    ) -> Result<(HandshakeDone<C, H, D, RoleInitiator>, usize), (Self, NoiseError)> {
+        match self.core.read_message(message, out) {
+            Ok(n) => Ok((HandshakeDone { core: self.core, _role: PhantomData }, n)),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh> HandshakeWrite<C, H, D, PatternNK, RoleResponder, Step1> {
+    #[total]
+    pub fn write_msg2_done(
+        mut self,
+        payload: &[u8],
+        ephemeral_priv: [u8; 32],
+        out: &mut [u8],
+    ) -> Result<(HandshakeDone<C, H, D, RoleResponder>, usize), (Self, NoiseError)> {
+        match self.core.write_message(payload, Some(ephemeral_priv), out) {
+            Ok(n) => Ok((HandshakeDone { core: self.core, _role: PhantomData }, n)),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh> HandshakeRead<C, H, D, PatternIK, RoleInitiator, Step1> {
+    #[total]
+    pub fn read_msg2_done(
+        mut self,
+        message: &[u8],
+        out: &mut [u8],
+    ) -> Result<(HandshakeDone<C, H, D, RoleInitiator>, usize), (Self, NoiseError)> {
+        match self.core.read_message(message, out) {
+            Ok(n) => Ok((HandshakeDone { core: self.core, _role: PhantomData }, n)),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh> HandshakeWrite<C, H, D, PatternIK, RoleResponder, Step1> {
+    #[total]
+    pub fn write_msg2_done(
+        mut self,
+        payload: &[u8],
+        ephemeral_priv: [u8; 32],
+        out: &mut [u8],
+    ) -> Result<(HandshakeDone<C, H, D, RoleResponder>, usize), (Self, NoiseError)> {
+        match self.core.write_message(payload, Some(ephemeral_priv), out) {
+            Ok(n) => Ok((HandshakeDone { core: self.core, _role: PhantomData }, n)),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh> HandshakeRead<C, H, D, PatternIKpsk2, RoleInitiator, Step1> {
+    #[total]
+    pub fn read_msg2_done(
+        mut self,
+        message: &[u8],
+        out: &mut [u8],
+    ) -> Result<(HandshakeDone<C, H, D, RoleInitiator>, usize), (Self, NoiseError)> {
+        match self.core.read_message(message, out) {
+            Ok(n) => Ok((HandshakeDone { core: self.core, _role: PhantomData }, n)),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+impl<C: Cipher, H: Hash, D: Dh> HandshakeWrite<C, H, D, PatternIKpsk2, RoleResponder, Step1> {
+    #[total]
+    pub fn write_msg2_done(
+        mut self,
+        payload: &[u8],
+        ephemeral_priv: [u8; 32],
+        out: &mut [u8],
+    ) -> Result<(HandshakeDone<C, H, D, RoleResponder>, usize), (Self, NoiseError)> {
+        match self.core.write_message(payload, Some(ephemeral_priv), out) {
+            Ok(n) => Ok((HandshakeDone { core: self.core, _role: PhantomData }, n)),
+            Err(e) => Err((self, e)),
+        }
+    }
+}
+
+/// Typestate entry points that construct `HandshakeWrite<..., Step0>` (Initiator)
+/// or `HandshakeRead<..., Step0>` (Responder).
+#[total]
+pub fn start_initiator<C: Cipher, H: Hash, D: Dh, P>(
+    protocol_name: &[u8],
+    pattern: Pattern,
+    prologue: &[u8],
+    keys: HandshakeKeys,
+) -> Result<HandshakeWrite<C, H, D, P, RoleInitiator, Step0>, NoiseError> {
+    let core = HandshakeCore::initialize(protocol_name, pattern, Role::Initiator, prologue, keys)?;
+    Ok(HandshakeWrite {
+        core: core,
+        _markers: PhantomData,
+    })
+}
+
+#[total]
+pub fn start_responder<C: Cipher, H: Hash, D: Dh, P>(
+    protocol_name: &[u8],
+    pattern: Pattern,
+    prologue: &[u8],
+    keys: HandshakeKeys,
+) -> Result<HandshakeRead<C, H, D, P, RoleResponder, Step0>, NoiseError> {
+    let core = HandshakeCore::initialize(protocol_name, pattern, Role::Responder, prologue, keys)?;
+    Ok(HandshakeRead {
+        core: core,
+        _markers: PhantomData,
+    })
+}

@@ -1,0 +1,32 @@
+-- Copyright 2026 rattle-noise contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, length, ltb, true, ℕ, ◌+◌
+
+-- Mathematical twin of Noise §5.1 CipherState: `(k, n)`.
+abbrev pub SpecCipherState : Type 0
+SpecCipherState = Option (List ℕ) × ℕ
+
+abbrev pub MAX_NONCE : ℕ
+MAX_NONCE = 18446744073709551615
+
+abbrev pub spec_init_key : Option (List ℕ) → SpecCipherState
+spec_init_key k = (k, 0)
+
+abbrev pub spec_has_key : SpecCipherState → Bool
+spec_has_key cs =
+  elim cs.0 [
+    Some _ ↦ true
+    | None ↦ false
+  ]
+
+abbrev pub spec_set_nonce : SpecCipherState → ℕ → SpecCipherState
+spec_set_nonce cs n = (cs.0, n)
+
+abbrev pub spec_rekey : (List ℕ → List ℕ) → SpecCipherState → Option SpecCipherState
+spec_rekey rekey_fn cs =
+  elim cs.0 [
+    None ↦ None
+    | Some k ↦ Some (Some (rekey_fn k), cs.1)
+  ]

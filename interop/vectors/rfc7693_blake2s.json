@@ -1,0 +1,41 @@
+{
+  "source": "RFC 7693 Appendix B (BLAKE2s-256) + Noise protocol-name boundary KATs",
+  "algorithm": "BLAKE2s-256",
+  "vectors": [
+    {
+      "name": "rfc7693_empty",
+      "input": "",
+      "digest": "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9"
+    },
+    {
+      "name": "rfc7693_appendix_b_abc",
+      "input": "616263",
+      "digest": "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
+    },
+    {
+      "name": "boundary_63_bytes",
+      "input": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e",
+      "digest": "e57cb79487dd57902432b250733813bd96a84efce59f650fac26e6696aefafc3"
+    },
+    {
+      "name": "boundary_64_bytes",
+      "input": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "digest": "56f34e8b96557e90c1f24b52d0c89d51086acf1b00f634cf1dde9233b8eaaa3e"
+    },
+    {
+      "name": "boundary_65_bytes",
+      "input": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+      "digest": "1b53ee94aaf34e4b159d48de352c7f0661d0a40edff95a0b1639b4090e974472"
+    },
+    {
+      "name": "noise_protocol_name_xx_blake2s",
+      "input": "4e6f6973655f58585f32353531395f436861436861506f6c795f424c414b453273",
+      "digest": "1ceedd81c5f458b225923dc2507787bf156f9251fc17c45af63263a929fc1ed2"
+    },
+    {
+      "name": "noise_protocol_name_ikpsk2_blake2s",
+      "input": "4e6f6973655f494b70736b325f32353531395f436861436861506f6c795f424c414b453273",
+      "digest": "60e26daef327efc02ec335e2a025d2d016eb4206f87277f52d38d1988b78cd36"
+    }
+  ]
+}
