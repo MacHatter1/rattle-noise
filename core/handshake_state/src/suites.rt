@@ -36,16 +36,6 @@ pub const NOISE_IKPSK2_25519_CHACHAPOLY_BLAKE2S: &[u8] = b"Noise_IKpsk2_25519_Ch
 #[derive(Copy, Clone)]
 pub struct ChaChaPolyCipher;
 
-#[total]
-fn map_aead_err(e: AeadError) -> NoiseError {
-    match e {
-        AeadError::MessageTooLong => NoiseError::MessageTooLong,
-        AeadError::MessageTooShort => NoiseError::MessageTooShort,
-        AeadError::BufferTooSmall => NoiseError::BufferTooSmall,
-        AeadError::AuthFailed => NoiseError::AuthFailed,
-    }
-}
-
 impl Cipher for ChaChaPolyCipher {
     #[total]
     fn encrypt(
@@ -57,7 +47,10 @@ impl Cipher for ChaChaPolyCipher {
     ) -> Result<usize, NoiseError> {
         match chacha20poly1305::encrypt(k, n, ad, plaintext, out) {
             Ok(written) => Ok(written),
-            Err(e) => Err(map_aead_err(e)),
+            Err(AeadError::MessageTooLong) => Err(NoiseError::MessageTooLong),
+            Err(AeadError::MessageTooShort) => Err(NoiseError::MessageTooShort),
+            Err(AeadError::BufferTooSmall) => Err(NoiseError::BufferTooSmall),
+            Err(AeadError::AuthFailed) => Err(NoiseError::AuthFailed),
         }
     }
 
@@ -71,7 +64,10 @@ impl Cipher for ChaChaPolyCipher {
     ) -> Result<usize, NoiseError> {
         match chacha20poly1305::decrypt(k, n, ad, ciphertext, out) {
             Ok(written) => Ok(written),
-            Err(e) => Err(map_aead_err(e)),
+            Err(AeadError::MessageTooLong) => Err(NoiseError::MessageTooLong),
+            Err(AeadError::MessageTooShort) => Err(NoiseError::MessageTooShort),
+            Err(AeadError::BufferTooSmall) => Err(NoiseError::BufferTooSmall),
+            Err(AeadError::AuthFailed) => Err(NoiseError::AuthFailed),
         }
     }
 

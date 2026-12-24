@@ -15,6 +15,8 @@ use traits::{
     TAGLEN,
 };
 
+ghost { from Rattle.traits.types use EmptyKey, MAX_NONCE as SPEC_MAX_NONCE };
+
 /// Noise §5.1 `CipherState` parameterized over an abstract `Cipher`.
 pub struct CipherState<C: Cipher> {
     k: Option<[u8; 32]>,
@@ -96,7 +98,7 @@ impl<C: Cipher> CipherState<C> {
                 | Ok written ↦ (written ≤ length out.old)
                     × elim self.old.k [
                         None ↦ (self.new ≡ self.old) × (written ≡ length plaintext.now)
-                        | Some key ↦ (self.old.n < types.MAX_NONCE)
+                        | Some key ↦ (self.old.n < SPEC_MAX_NONCE)
                             × (self.new.k ≡ Some key)
                             × (self.new.n ≡ self.old.n + 1)
                             × (written ≡ length plaintext.now + 16)
@@ -152,7 +154,7 @@ impl<C: Cipher> CipherState<C> {
                 | Ok written ↦ (written ≤ length out.old)
                     × elim self.old.k [
                         None ↦ (self.new ≡ self.old) × (written ≡ length ciphertext.now)
-                        | Some key ↦ (self.old.n < types.MAX_NONCE)
+                        | Some key ↦ (self.old.n < SPEC_MAX_NONCE)
                             × (self.new.k ≡ Some key)
                             × (self.new.n ≡ self.old.n + 1)
                             × (written + 16 ≡ length ciphertext.now)
@@ -196,7 +198,7 @@ impl<C: Cipher> CipherState<C> {
     pub fn rekey(&mut self) -> Result<(), NoiseError>
         ensures {
             elim self.old.k [
-                None ↦ (result ≡ Err types.EmptyKey) × (self.new ≡ self.old)
+                None ↦ (result ≡ Err EmptyKey) × (self.new ≡ self.old)
                 | Some _ ↦ (result ≡ Ok tt)
                     × (self.new.k ≢ None)
                     × (self.new.n ≡ self.old.n)

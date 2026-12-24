@@ -233,6 +233,25 @@ impl Poly1305State {
         }
     }
 
+    /// Sum of 5 products `x_i * y_i` in `u64` where `x_i < 2^28` and `y_i < 2^29`,
+    /// bounded by `5 * 2^57 < 2^60`. Isolates nonlinear bounds from the carry chain.
+    #[total]
+    fn mul5_u64(
+        x0: u64, y0: u64,
+        x1: u64, y1: u64,
+        x2: u64, y2: u64,
+        x3: u64, y3: u64,
+        x4: u64, y4: u64,
+    ) -> u64
+        requires {
+            (x0 < 2 ^ 28) × (x1 < 2 ^ 28) × (x2 < 2 ^ 28) × (x3 < 2 ^ 28) × (x4 < 2 ^ 28)
+            × (y0 < 2 ^ 29) × (y1 < 2 ^ 29) × (y2 < 2 ^ 29) × (y3 < 2 ^ 29) × (y4 < 2 ^ 29)
+        }
+        ensures { result < 2 ^ 60 }
+    {
+        x0 * y0 + x1 * y1 + x2 * y2 + x3 * y3 + x4 * y4
+    }
+
     /// Absorb one 16-byte Poly1305 block (`hibit = 1 << 24` for full blocks, `0` if pre-padded).
     #[total]
     fn absorb_block(&mut self, block: &[u8; 16], hibit: u64)
@@ -271,11 +290,11 @@ impl Poly1305State {
         let s4 = self.s5[3];
 
         // h = (h * r) mod (2^130 - 5), using 2^130 ≡ 5 (mod p)
-        let mut d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
-        let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
-        let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
-        let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
-        let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+        let mut d0 = Poly1305State::mul5_u64(h0, r0, h1, s4, h2, s3, h3, s2, h4, s1);
+        let mut d1 = Poly1305State::mul5_u64(h0, r1, h1, r0, h2, s4, h3, s3, h4, s2);
+        let mut d2 = Poly1305State::mul5_u64(h0, r2, h1, r1, h2, r0, h3, s4, h4, s3);
+        let mut d3 = Poly1305State::mul5_u64(h0, r3, h1, r2, h2, r1, h3, r0, h4, s4);
+        let mut d4 = Poly1305State::mul5_u64(h0, r4, h1, r3, h2, r2, h3, r1, h4, r0);
 
         // Partial carry propagation
         let mut c = d0 >> 26;

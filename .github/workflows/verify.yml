@@ -50,8 +50,9 @@ jobs:
         with:
           toolchain: nightly-2026-08-15
 
-      - name: Cache Cargo build for AnTT
-        uses: actions/cache@v4
+      - name: Restore Cargo build cache for AnTT
+        id: antt-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -66,13 +67,23 @@ jobs:
             --config profile.release.lto=false \
             --config profile.release.codegen-units=16
 
+      - name: Save Cargo build cache for AnTT
+        if: always() && steps.antt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rattle/antt/target
+          key: antt-${{ runner.os }}-${{ hashFiles('rattle/antt/Cargo.lock') }}
+
       - name: Check toolchain/smoke-antt
         working-directory: rattle-noise/toolchain/smoke-antt
         run: ../../../rattle/antt/target/release/antt check src
 
       - name: Check antt-proofs (0 rejected, 0 holes, 0 axioms)
         working-directory: rattle-noise/antt-proofs
-        run: ../../../rattle/antt/target/release/antt check src
+        run: ../../rattle/antt/target/release/antt check src
 
   rattle-x86-verify:
     name: Full Rattle + x86-model Verification (x86-64-v3 Linux)
@@ -86,8 +97,9 @@ jobs:
         with:
           version: '0.2.0'
 
-      - name: Cache Bazel output base
-        uses: actions/cache@v4
+      - name: Restore Bazel output base cache
+        id: bazel-cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/bazel
           key: bazel-rattle-${{ runner.os }}-${{ hashFiles('MODULE.bazel', '.bazelversion') }}
@@ -99,3 +111,10 @@ jobs:
 
       - name: Build and verify all Rattle crates (smoke, crypto, core)
         run: bazel build --keep_going //toolchain/smoke //crypto/... //core/...
+
+      - name: Save Bazel output base cache
+        if: always() && steps.bazel-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/bazel
+          key: bazel-rattle-${{ runner.os }}-${{ hashFiles('MODULE.bazel', '.bazelversion') }}
