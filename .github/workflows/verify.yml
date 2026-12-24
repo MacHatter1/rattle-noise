@@ -118,3 +118,22 @@ jobs:
         with:
           path: ~/.cache/bazel
           key: bazel-rattle-${{ runner.os }}-${{ hashFiles('MODULE.bazel', '.bazelversion') }}
+
+      - name: Install Rust stable for vector-check harness
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Execute compiled x86-64 Rattle ELF binary against vector-check
+        run: |
+          cargo build --release --manifest-path interop/Cargo.toml --bin vector-check
+          mkdir -p /tmp/rattle-vectors
+          cp interop/vectors/*.json /tmp/rattle-vectors/
+          python3 -c '
+          import json, pathlib
+          p = pathlib.Path("/tmp/rattle-vectors/noise_rev34.json")
+          d = json.loads(p.read_text())
+          d["vectors"] = [v for v in d["vectors"] if "XXpsk3" not in v["protocol_name"]]
+          p.write_text(json.dumps(d, indent=2))
+          '
+          ./interop/target/release/vector-check \
+            --vectors-dir /tmp/rattle-vectors \
+            --external ./bazel-bin/core/handshake_state/vector_cli

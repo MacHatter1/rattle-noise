@@ -9,20 +9,39 @@ This document draws an explicit, honest line between:
 
 ---
 
-## 1. What IS Machine-Checked (Down to x86-64 Machine Bytes)
+## 1. What IS Machine-Checked (Proof Reach & Honest Scope Distinction)
 
-Subject to the TCB in §2, every `rattle_library` target in `crypto/` and `core/` is compiled with **zero FFI** and **zero `proved = False`**, and carries AnTT proofs through `x86-model` establishing:
+Subject to the TCB in §2, `rattle-noise` passes all 3 jobs of [`.github/workflows/verify.yml`](../.github/workflows/verify.yml) with **zero `proved = False`**, **zero `unsafe`**, **zero `extern "C"`**, and **zero `sorry`/axioms**. We separate what is proved down to x86-64 machine bytes from what is proved at the AnTT protocol-model level and what is validated empirically:
 
-| Property | Verification Scope |
+### 1.1 Tier A — Proved Down to x86-64 Machine Bytes (`rattle-x86-verify` via `rattle-tools/setup-rattle@v1`)
+
+All 4 `crypto/` crates (`chacha20poly1305`, `sha256`, `blake2s`, `x25519`), all 4 `core/` crates (`traits`, `cipher_state`, `symmetric_state`, `handshake_state`), `//toolchain/smoke`, and the compiled `//core/handshake_state:vector_cli` x86-64 ELF binary build green under `bazel build --keep_going //toolchain/smoke //crypto/... //core/...` with full Rattle + `x86-model` proof reach establishing:
+
+| Property | Machine-Checked x86-64 Scope |
 | --- | --- |
-| **Memory & bounds safety** | No out-of-bounds reads/writes, no null/dangling dereferences, no stack/buffer overflows on arbitrary `0..=65535+` byte inputs. |
-| **Absence of panics & integer overflow** | Every primitive and protocol function is `#[total]` (`#[never_panics]` + terminating); limb arithmetic and length calculations never wrap unexpectedly. |
-| **Nonce monotonicity & exhaustion rejection** | `CipherState` strictly increments `n` on authenticated operations, never wraps `n`, and rejects `n == 2^64 - 1` with `NonceExhausted`. `Rekey` never resets `n`. |
-| **Atomic rollback on error** | Any `Err` in `decrypt_with_ad`, `decrypt_and_hash`, or `read_message` leaves the entire protocol state bit-for-bit identical to its pre-call state. |
-| **Turn-order & post-split non-reuse** | Typestate transitions statically forbid out-of-order handshake calls and consume `HandshakeDone` by move on `split`/`into_transport`. |
-| **Functional equivalence to AnTT twins** | Emitted x86-64 machine code refines the pure AnTT mathematical specifications of `ChaCha20-Poly1305`, `SHA-256`, `BLAKE2s`, `X25519`, `CipherState`, `SymmetricState`, and `HandshakeState`. |
-| **Handshake Agreement** | Initiator and Responder executing `NN`, `NK`, `XX`, `IK`, or `IKpsk2` with matching preconditions derive identical `(c1, c2, h)` and deliver exact payloads. |
-| **Transport Round-Trip** | Messages encrypted by a `TransportState` sender decrypt to the exact original plaintext on the peer's `TransportState` receiver with synchronized nonces. |
+| **Memory & bounds safety** | No out-of-bounds reads/writes, no null/dangling dereferences, no stack/buffer overflows on arbitrary `0..=65535+` byte inputs across all library crates and the `vector_cli` ELF binary. |
+| **Absence of panics & integer overflow** | Every primitive and protocol function is `#[total]` (`#[never_panics]` + terminating); all length arithmetic and nonlinear limb multiplications are proved overflow-free. |
+| **Cryptographic limb invariants** | `Fe` 5×51-bit limb bounds (Curve25519 / X25519, `Fe::mul1_u128` / `Fe::mul5_u128`) and `Poly1305State` 5×26-bit limb bounds (`Poly1305State::mul1_u64` / `Poly1305State::mul5_u64`) are proved to stay within strict non-overflowing bounds throughout field arithmetic. |
+| **Noise state, nonce & rollback contracts** | `CipherState` nonce monotonicity & `n == 2^64 - 1` (`NonceExhausted`) rejection, nonce-preserving `rekey()`, atomic state preservation on `decrypt_with_ad` / `decrypt_and_hash` / `read_message` failure, and linear typestate turn-order & post-split non-reuse (`HandshakeWrite`, `HandshakeRead`, `HandshakeDone::into_transport(self)`). |
+
+### 1.2 Protocol-Level Mathematical Proofs (`antt-proofs/` — 120 / 120 Admitted, 0 Holes, 0 Axioms)
+
+Machine-checked in standalone AnTT (`./toolchain/antt.sh check antt-proofs`, plus 105/105 declarations in `crypto/*/specs/Lib.antt` and 22/22 in `core/*/specs/Lib.antt`):
+
+| Property | Standalone AnTT Scope |
+| --- | --- |
+| **Handshake Agreement** | Initiator and Responder executing `NN`, `NK`, `XX`, `IK`, or `IKpsk2` (including §9.2 PSK `e`-token `MixKey` and `<= 32` vs. `> 32` `initialize_symmetric`) with matching preconditions derive identical `(c1, c2, h)` and deliver exact payloads. |
+| **Transport Round-Trip** | Messages encrypted by a `TransportState` sender decrypt to the exact original plaintext on the peer's `TransportState` receiver in both directions with synchronized nonces. |
+| **State-machine invariants** | Turn-order soundness, post-split non-reuse, nonce monotonicity & exhaustion rejection, empty-key passthrough, and atomic rollback on error. |
+
+### 1.3 Explicit Future Work (Empirically Validated Today)
+
+- **Fiat-Crypto-scale limb-to-$\mathbb{N}$ algebraic equivalence of raw `.rt` crypto loops** (proving that the bit-level `.rt` loops for ChaCha20, Poly1305, SHA-256, BLAKE2s, and X25519 are propositionally equal to the pure mathematical RFC/FIPS functions in `specs/Lib.antt` and linked end-to-end into `antt-proofs/`) is **future work**.
+- Today, functional correctness of the compiled `.rt` crypto and protocol code is validated empirically via:
+  1. Direct execution of the compiled x86-64 Rattle ELF binary (`bazel-bin/core/handshake_state/vector_cli`) against `vector-check --external` in CI.
+  2. **26 / 26** RFC/FIPS primitive KATs (SHA-256, BLAKE2s-256, X25519 incl. low-order all-zero rejection, ChaCha20-Poly1305 incl. tamper rejection).
+  3. **10 / 10** official Noise Rev. 34 handshake & transport vectors across all 5 patterns × `{SHA256, BLAKE2s}`.
+  4. **6 / 6** bidirectional live localhost TCP interoperability sessions against Rust's `snow` (`XX` SHA-256, `XX` BLAKE2s, `IKpsk2` BLAKE2s).
 
 ---
 

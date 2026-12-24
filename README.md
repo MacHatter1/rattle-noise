@@ -1,6 +1,8 @@
 # `rattle-noise`
 
-A **pure-Rattle, Sans-I/O** implementation of the [Noise Protocol Framework (Revision 34)](https://noiseprotocol.org/noise.html), built for end-to-end formal verification in [AnTT](https://github.com/anthropics/rattle) down to x86-64 machine code — with **zero FFI**, **zero `unsafe`**, and **zero `proved = False`**.
+[![Verify rattle-noise](https://github.com/MacHatter1/rattle-noise/actions/workflows/verify.yml/badge.svg)](https://github.com/MacHatter1/rattle-noise/actions/workflows/verify.yml)
+
+A **pure-Rattle, Sans-I/O** implementation of the [Noise Protocol Framework (Revision 34)](https://noiseprotocol.org/noise.html), verified in [AnTT](https://github.com/anthropics/rattle) and compiled down to verified x86-64 machine code (`x86-model`) — with **zero FFI (`extern "C"`)**, **zero `unsafe`**, and **zero `proved = False`**.
 
 > **Research Artifact:** `anthropics/rattle` is an unmaintained, unaudited research preview. Do **not** deploy `rattle-noise` in security-critical production systems. See [docs/SECURITY.md](docs/SECURITY.md) for the complete trust boundary.
 
@@ -54,18 +56,17 @@ rattle-noise/
 
 ## Verification Results
 
-### 1. Machine-Checked AnTT Proofs & Escape-Hatch Audit
+### 1. CI Verification & Proof Reach (`verify.yml` — All 3 Jobs Passing)
 
-| Check | Result | Scope |
+| Check / CI Job | Status | Scope & Proof Reach |
 | --- | --- | --- |
-| `antt-proofs/` (`noise_proto`) | **120 / 120 admitted** (0 rejected, 0 holes, 0 axioms) | `Types` (21), `CipherState` (24), `SymmetricState` (17), `HandshakeState` (58) — nonce monotonicity & exhaustion, atomic rollback, turn-order soundness, post-split non-reuse, **Handshake Agreement** for all 5 patterns (`NN`, `NK`, `XX`, `IK`, `IKpsk2`), and **Transport Round-Trip** in both directions |
-| `crypto/*/specs/Lib.antt` | **105 / 105 admitted** (0 rejected, 0 holes) | `chacha20poly1305` (30), `sha256` (26), `blake2s` (24), `x25519` (25) |
-| `core/*/specs/Lib.antt` | **22 / 22 admitted** (0 rejected, 0 holes) | `traits` (6), `cipher_state` (6), `symmetric_state` (4), `handshake_state` (6) |
-| `./toolchain/audit.sh --include-smoke` | **PASS — 0 violations** | 13 `.rt`, 26 `.antt`, 9 `BUILD.bazel` files scanned: 0 `proved = False`, 0 axioms/postulates, 0 holes, 0 `unsafe`/FFI |
+| **`rattle-x86-verify`** (x86-64-v3 Linux via `rattle-tools/setup-rattle@v1`) | **PASS** | `bazel build --keep_going //toolchain/smoke //crypto/... //core/...` — all 4 `crypto/` crates (`chacha20poly1305`, `sha256`, `blake2s`, `x25519`), all 4 `core/` crates (`traits`, `cipher_state`, `symmetric_state`, `handshake_state`), `//toolchain/smoke`, and the `//core/handshake_state:vector_cli` x86-64 ELF binary verified down to x86-64 machine bytes (`x86-model`) with zero `proved = False`, zero `unsafe`, zero `extern "C"`, and zero `sorry`/axioms. Also executes the compiled x86-64 ELF binary (`bazel-bin/core/handshake_state/vector_cli`) directly against `vector-check --external` in CI. |
+| **`antt-proofs`** (`noise_proto` + crate specs) | **PASS** | **120 / 120 admitted** in `antt-proofs/` (`Types`: 21, `CipherState`: 24, `SymmetricState`: 17, `HandshakeState`: 58) + **105 / 105 admitted** in `crypto/*/specs/Lib.antt` + **22 / 22 admitted** in `core/*/specs/Lib.antt` (0 rejected, 0 holes, 0 axioms). Proves nonce monotonicity & exhaustion, atomic rollback, turn-order soundness, post-split non-reuse, **Handshake Agreement** for all 5 patterns (`NN`, `NK`, `XX`, `IK`, `IKpsk2`), and **Transport Round-Trip** in both directions. |
+| **`hygiene-and-interop`** (`./toolchain/audit.sh --include-smoke` + `interop/`) | **PASS** | 13 `.rt`, 28 `.antt`, 9 `BUILD.bazel` files scanned: **0** `proved = False`, **0** axioms/postulates, **0** holes, **0** `unsafe`/FFI; `vector-check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings` all green. |
 
-### 2. Empirical Ground-Truth & Interop Testing (on Real `.rt` Sources)
+### 2. Empirical Ground-Truth & Interop Testing (Compiled x86-64 ELF & `.rt` Sources)
 
-`interop/` executes the actual pure-Rattle `.rt` implementations (`crypto/*/src/lib.rt` and `core/*/src/*.rt`) via a mechanical contract-stripping harness (`interop/build.rs`) with zero algorithmic edits:
+In addition to executing the compiled x86-64 Rattle ELF binary (`bazel-bin/core/handshake_state/vector_cli`) directly against `vector-check --external` in CI, `interop/` runs the pure-Rattle `.rt` implementations (`crypto/*/src/lib.rt` and `core/*/src/*.rt`) via a mechanical contract-stripping harness (`interop/build.rs`) with zero algorithmic edits:
 
 - **26 / 26 RFC & FIPS Primitive KATs:** 7/7 FIPS 180-4 SHA-256, 7/7 RFC 7693 BLAKE2s-256, 7/7 RFC 7748 X25519 (including low-order all-zero DH rejection), 5/5 RFC 8439 ChaCha20-Poly1305 AEAD (including tamper rejection & output zeroization).
 - **10 / 10 Official Noise Rev. 34 Vectors:** Byte-for-byte match on every handshake message, `handshake_hash`, and transport message across `NN`, `NK`, `XX`, `IK`, `IKpsk2` × `{SHA256, BLAKE2s}` (plus 12/12 verified on `snow`).
@@ -93,12 +94,13 @@ Measured with `cargo run --release --offline --bin bench-rattle-vs-snow` on Appl
 
 Full details live in [docs/DESIGN.md](docs/DESIGN.md) (module contracts & Gate 2 obligations `VO-1`–`VO-7`) and [docs/SECURITY.md](docs/SECURITY.md) (security boundary).
 
-- **Verified locally (macOS ARM64 / any host with AnTT + Rust):**
-  - Native AnTT proof checking of all 120 protocol declarations (`antt-proofs/`) and all 127 crate spec declarations (`crypto/*/specs`, `core/*/specs`).
-  - Static escape-hatch / axiom / `unsafe` / FFI audit (`./toolchain/audit.sh --include-smoke`).
-  - Empirical execution of the real `.rt` implementations against all KATs, Noise Rev. 34 vectors, adversarial tests, and live TCP interop with `snow` (`interop/`).
-- **Verified on x86-64-v3 Linux CI ([`.github/workflows/verify.yml`](.github/workflows/verify.yml)):**
-  - Full `bazel build //crypto/... //core/...` with Rattle MIR contract verification and `x86-model` (`IsCompiledFrom`) machine-code proof reach (requires an x86-64-v3 AVX2 Linux host with bootstrapped `rattle` + Bazel `9.3.1`).
+- **Tier A — Proved down to x86-64 machine bytes ([`.github/workflows/verify.yml`](.github/workflows/verify.yml) `rattle-x86-verify`):**
+  - `#[total]` / `#[never_panics]`, memory/bounds safety, integer-overflow freedom, `Fe` 5×51-bit (X25519) & `Poly1305State` 5×26-bit limb-bound invariants, and Noise state/nonce/rollback contracts across all 4 `crypto/` crates, all 4 `core/` crates, `//toolchain/smoke`, and the `//core/handshake_state:vector_cli` x86-64 ELF binary (zero `proved = False`, zero `unsafe`, zero `extern "C"`, zero `sorry`/axioms).
+  - The compiled x86-64 ELF binary (`bazel-bin/core/handshake_state/vector_cli`) is executed directly against `vector-check --external` in CI.
+- **Protocol-Level AnTT Proofs (`antt-proofs/`, 120 / 120 admitted, 0 holes, 0 axioms):**
+  - Full Noise Rev. 34 Handshake Agreement (`NN`, `NK`, `XX`, `IK`, `IKpsk2`), Transport Round-Trip (both directions), turn-order soundness, post-split non-reuse, nonce monotonicity & exhaustion rejection, and atomic rollback — checked both locally (`./toolchain/antt.sh check antt-proofs`) and in CI.
+- **Explicit Future Work (Empirically Validated Today):**
+  - Fiat-Crypto-scale limb-to-$\mathbb{N}$ algebraic equivalence of raw `.rt` crypto loops is not yet formally linked to the `.rt` implementations; today it is validated empirically via 26/26 RFC/FIPS primitive KATs, 10/10 Noise Rev. 34 vectors, compiled x86-64 ELF `vector-check --external`, and 6/6 bidirectional live TCP interop sessions against Rust `snow`.
 - **Trusted Computing Base & Out of Scope:**
   - The Rattle→MIR frontend, AnTT kernel, `x86-model` (vs. physical silicon), and spec transcription fidelity are in the TCB.
   - Microarchitectural side channels (CPU cache timing, speculative execution), computational security reductions (IND-CPA / CDH), host CSPRNG entropy, and network framing/DoS are **not** formally proved.
