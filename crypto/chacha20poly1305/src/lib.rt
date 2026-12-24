@@ -233,6 +233,15 @@ impl Poly1305State {
         }
     }
 
+    /// Single bounded product in `u64`: `x < 2^28`, `y < 2^29` => `x * y < 2^57`.
+    #[total]
+    fn mul1_u64(x: u64, y: u64) -> u64
+        requires { (x < 2 ^ 28) × (y < 2 ^ 29) }
+        ensures { result < 2 ^ 57 }
+    {
+        x * y
+    }
+
     /// Sum of 5 products `x_i * y_i` in `u64` where `x_i < 2^28` and `y_i < 2^29`,
     /// bounded by `5 * 2^57 < 2^60`. Isolates nonlinear bounds from the carry chain.
     #[total]
@@ -249,7 +258,11 @@ impl Poly1305State {
         }
         ensures { result < 2 ^ 60 }
     {
-        x0 * y0 + x1 * y1 + x2 * y2 + x3 * y3 + x4 * y4
+        Poly1305State::mul1_u64(x0, y0)
+            + Poly1305State::mul1_u64(x1, y1)
+            + Poly1305State::mul1_u64(x2, y2)
+            + Poly1305State::mul1_u64(x3, y3)
+            + Poly1305State::mul1_u64(x4, y4)
     }
 
     /// Absorb one 16-byte Poly1305 block (`hibit = 1 << 24` for full blocks, `0` if pre-padded).

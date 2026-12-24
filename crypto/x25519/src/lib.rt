@@ -165,6 +165,15 @@ impl Fe {
         .carry_reduce()
     }
 
+    /// Single bounded product in `u128`: `x < 2^52`, `y < 2^57` => `x * y < 2^109`.
+    #[total]
+    fn mul1_u128(x: u128, y: u128) -> u128
+        requires { (x < 2 ^ 52) × (y < 2 ^ 57) }
+        ensures { result < 2 ^ 109 }
+    {
+        x * y
+    }
+
     /// Sum of 5 products `x_i * y_i` in `u128` where `x_i < 2^52` and `y_i < 2^57`,
     /// bounded by `5 * 2^109 < 2^112`. Isolates nonlinear bounds from the carry chain.
     #[total]
@@ -181,7 +190,11 @@ impl Fe {
         }
         ensures { result < 2 ^ 112 }
     {
-        x0 * y0 + x1 * y1 + x2 * y2 + x3 * y3 + x4 * y4
+        Fe::mul1_u128(x0, y0)
+            + Fe::mul1_u128(x1, y1)
+            + Fe::mul1_u128(x2, y2)
+            + Fe::mul1_u128(x3, y3)
+            + Fe::mul1_u128(x4, y4)
     }
 
     /// Field multiplication `a * b` mod (2^255 - 19) using `u128` intermediates.
