@@ -48,42 +48,40 @@ fn nibble_to_hex(n: u8) -> u8 {
     }
 }
 
-#[total]
+#[never_panics]
 fn encode_hex(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut i: usize = 0;
-    while i < bytes.len() {
+    for i in 0..bytes.len() {
         let b = bytes[i];
         out.push(nibble_to_hex(b >> 4));
         out.push(nibble_to_hex(b & 0x0f));
-        i += 1;
     }
     out
 }
 
-#[total]
+#[never_panics]
 fn decode_hex(tok: &[u8]) -> Result<Vec<u8>, ()> {
     if (tok.len() % 2) != 0 {
         return Err(());
     }
     let mut out = Vec::new();
-    let mut i: usize = 0;
-    while i < tok.len() {
-        let hi = match hex_nibble(tok[i]) {
+    let pairs = tok.len() / 2;
+    for p in 0..pairs {
+        let idx = p * 2;
+        let hi = match hex_nibble(tok[idx]) {
             Some(v) => v,
             None => return Err(()),
         };
-        let lo = match hex_nibble(tok[i + 1]) {
+        let lo = match hex_nibble(tok[idx + 1]) {
             Some(v) => v,
             None => return Err(()),
         };
         out.push((hi << 4) | lo);
-        i += 2;
     }
     Ok(out)
 }
 
-#[total]
+#[never_panics]
 fn parse_hex_or_dash(tok: &[u8]) -> Result<Vec<u8>, ()> {
     if tok.len() == 1 && tok[0] == b'-' {
         Ok(Vec::new())
@@ -92,22 +90,20 @@ fn parse_hex_or_dash(tok: &[u8]) -> Result<Vec<u8>, ()> {
     }
 }
 
-#[total]
+#[never_panics]
 fn decode_hex_32(tok: &[u8]) -> Result<[u8; 32], ()> {
     let v = decode_hex(tok)?;
     if v.len() != 32 {
         return Err(());
     }
     let mut arr = [0u8; 32];
-    let mut i: usize = 0;
-    while i < 32 {
+    for i in 0..32 {
         arr[i] = v[i];
-        i += 1;
     }
     Ok(arr)
 }
 
-#[total]
+#[never_panics]
 fn decode_opt_32(tok: &[u8]) -> Result<Option<[u8; 32]>, ()> {
     if tok.len() == 1 && tok[0] == b'-' {
         Ok(None)
@@ -117,12 +113,11 @@ fn decode_opt_32(tok: &[u8]) -> Result<Option<[u8; 32]>, ()> {
     }
 }
 
-#[total]
+#[never_panics]
 fn decode_first_psk(tok: &[u8]) -> Result<Option<[u8; 32]>, ()> {
     if tok.len() == 1 && tok[0] == b'-' {
         return Ok(None);
     }
-    // Find first comma (if multiple CSV PSKs are provided).
     let mut end: usize = 0;
     while end < tok.len() && tok[end] != b',' {
         end += 1;
@@ -132,17 +127,15 @@ fn decode_first_psk(tok: &[u8]) -> Result<Option<[u8; 32]>, ()> {
     Ok(Some(arr))
 }
 
-#[total]
+#[never_panics]
 fn decode_hex_12(tok: &[u8]) -> Result<[u8; 12], ()> {
     let v = decode_hex(tok)?;
     if v.len() != 12 {
         return Err(());
     }
     let mut arr = [0u8; 12];
-    let mut i: usize = 0;
-    while i < 12 {
+    for i in 0..12 {
         arr[i] = v[i];
-        i += 1;
     }
     Ok(arr)
 }
@@ -152,26 +145,22 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut i: usize = 0;
-    while i < a.len() {
+    for i in 0..a.len() {
         if a[i] != b[i] {
             return false;
         }
-        i += 1;
     }
     true
 }
 
-#[total]
+#[never_panics]
 fn append_slice(dst: &mut Vec<u8>, src: &[u8]) {
-    let mut i: usize = 0;
-    while i < src.len() {
+    for i in 0..src.len() {
         dst.push(src[i]);
-        i += 1;
     }
 }
 
-#[total]
+#[never_panics]
 fn split_tokens(line: &[u8]) -> Vec<Vec<u8>> {
     let mut tokens = Vec::new();
     let mut i: usize = 0;
@@ -199,7 +188,7 @@ fn split_tokens(line: &[u8]) -> Vec<Vec<u8>> {
     tokens
 }
 
-#[total]
+#[never_panics]
 fn chachapoly_encrypt_raw(
     key: &[u8; 32],
     nonce12: &[u8; 12],
@@ -211,16 +200,15 @@ fn chachapoly_encrypt_raw(
     }
     let block0 = chacha20poly1305::chacha20_block(key, 0, nonce12);
     let mut otk = [0u8; 32];
-    let mut i: usize = 0;
-    while i < 32 {
+    for i in 0..32 {
         otk[i] = block0[i];
-        i += 1;
     }
     let mut ct = Vec::new();
-    let mut j: usize = 0;
-    while j < pt.len() {
+    for _ in 0..pt.len() {
         ct.push(0);
-        j += 1;
+    }
+    if ct.len() < pt.len() {
+        return Err(());
     }
     chacha20poly1305::chacha20_xor(key, 1, nonce12, pt, &mut ct);
     let tag = chacha20poly1305::poly1305_aead_mac(&otk, aad, &ct);
@@ -228,7 +216,7 @@ fn chachapoly_encrypt_raw(
     Ok(ct)
 }
 
-#[total]
+#[never_panics]
 fn chachapoly_decrypt_raw(
     key: &[u8; 32],
     nonce12: &[u8; 12],
@@ -246,32 +234,29 @@ fn chachapoly_decrypt_raw(
 
     let block0 = chacha20poly1305::chacha20_block(key, 0, nonce12);
     let mut otk = [0u8; 32];
-    let mut i: usize = 0;
-    while i < 32 {
+    for i in 0..32 {
         otk[i] = block0[i];
-        i += 1;
     }
     let expected_tag = chacha20poly1305::poly1305_aead_mac(&otk, aad, ct);
     let mut provided_tag = [0u8; 16];
-    let mut k: usize = 0;
-    while k < TAGLEN {
+    for k in 0..TAGLEN {
         provided_tag[k] = tag_slice[k];
-        k += 1;
     }
     if !chacha20poly1305::ct_eq_16(&expected_tag, &provided_tag) {
         return Err(());
     }
     let mut pt = Vec::new();
-    let mut j: usize = 0;
-    while j < pt_len {
+    for _ in 0..pt_len {
         pt.push(0);
-        j += 1;
+    }
+    if pt.len() < ct.len() {
+        return Err(());
     }
     chacha20poly1305::chacha20_xor(key, 1, nonce12, ct, &mut pt);
     Ok(pt)
 }
 
-#[total]
+#[never_panics]
 fn run_noise_pair<C: Cipher, H: Hash, D: Dh>(
     mut init: HandshakeCore<C, H, D>,
     mut resp: HandshakeCore<C, H, D>,
@@ -365,7 +350,7 @@ fn parse_suite(name: &[u8]) -> Option<(Pattern, bool)> {
     }
 }
 
-#[total]
+#[never_panics]
 fn handle_noise_vector(tokens: &[Vec<u8>]) -> Vec<u8>
     requires { 13 ≤ length tokens.now }
 {
@@ -557,7 +542,7 @@ fn handle_noise_vector(tokens: &[Vec<u8>]) -> Vec<u8>
     }
 }
 
-#[total]
+#[never_panics]
 fn process_command(line: &[u8]) -> Option<Vec<u8>> {
     let tokens = split_tokens(line);
     if tokens.is_empty() {

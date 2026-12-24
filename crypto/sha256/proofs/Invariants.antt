@@ -1,0 +1,61 @@
+-- Copyright 2026 rattle-noise contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use length, ⊤
+use Rattle.sha256.crate.given {𝓁} as given
+
+abbrev pub compress : given.compress-given
+compress = record {
+  loop-i = λ now. now.i ≤ 16;
+  loop-i-measure = λ now. 16 - now.i;
+  loop-i-2 = λ now. 16 ≤ now.i;
+  loop-i-2-measure = λ now. 64 - now.i;
+  loop-r = λ _. ⊤;
+  loop-r-measure = λ now. 64 - now.r;
+}
+
+abbrev pub impl-Sha256Hasher-update : given.impl-Sha256Hasher-update-given
+impl-Sha256Hasher-update = record {
+  loop-offset = λ now. now.self.old.buf_len < 64;
+  loop-offset-measure = λ now. now.len - now.offset;
+}
+
+abbrev pub impl-Sha256Hasher-finalize : given.impl-Sha256Hasher-finalize-given
+impl-Sha256Hasher-finalize = record {
+  loop-self = λ _. ⊤;
+  loop-self-measure = λ now. 64 - now.self.buf_len;
+  loop-self-2 = λ _. ⊤;
+  loop-self-2-measure = λ now. 56 - now.self.buf_len;
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 8 - now.i;
+  loop-w = λ _. ⊤;
+  loop-w-measure = λ now. 8 - now.w;
+}
+
+abbrev pub hmac_sha256 : given.hmac_sha256-given
+hmac_sha256 = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+  loop-i-else-len-gt64 = λ _. ⊤;
+  loop-i-else-len-gt64-measure = λ now. length now.key - now.i;
+  loop-i-2 = λ _. ⊤;
+  loop-i-2-measure = λ now. 64 - now.i;
+}
+
+abbrev pub hkdf_sha256_2 : given.hkdf_sha256_2-given
+hkdf_sha256_2 = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub hkdf_sha256_3 : given.hkdf_sha256_3-given
+hkdf_sha256_3 = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+  loop-j = λ _. ⊤;
+  loop-j-measure = λ now. 32 - now.j;
+}

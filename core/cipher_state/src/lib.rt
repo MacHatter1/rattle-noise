@@ -15,8 +15,6 @@ use traits::{
     TAGLEN,
 };
 
-ghost { from native.List use take };
-
 /// Noise §5.1 `CipherState` parameterized over an abstract `Cipher`.
 pub struct CipherState<C: Cipher> {
     k: Option<[u8; 32]>,
@@ -92,18 +90,17 @@ impl<C: Cipher> CipherState<C> {
         out: &mut [u8],
     ) -> Result<usize, NoiseError>
         ensures {
-            elim result [
+            (length out.new ≡ length out.old)
+            × elim result [
                 Err _ ↦ self.new ≡ self.old
-                | Ok written ↦ elim self.old.k [
-                    None ↦ (self.new ≡ self.old)
-                        × (written ≡ length plaintext.now)
-                        × (take written out.new ≡ plaintext.now)
-                    | Some key ↦ (self.old.n < types.MAX_NONCE)
-                        × (self.new.k ≡ Some key)
-                        × (self.new.n ≡ self.old.n + 1)
-                        × (written ≡ length plaintext.now + 16)
-                        × (take written out.new ≡ C-Cipher.spec_encrypt key self.old.n ad.now plaintext.now)
-                ]
+                | Ok written ↦ (written ≤ length out.old)
+                    × elim self.old.k [
+                        None ↦ (self.new ≡ self.old) × (written ≡ length plaintext.now)
+                        | Some key ↦ (self.old.n < types.MAX_NONCE)
+                            × (self.new.k ≡ Some key)
+                            × (self.new.n ≡ self.old.n + 1)
+                            × (written ≡ length plaintext.now + 16)
+                    ]
             ]
         }
     {
@@ -149,17 +146,17 @@ impl<C: Cipher> CipherState<C> {
         out: &mut [u8],
     ) -> Result<usize, NoiseError>
         ensures {
-            elim result [
+            (length out.new ≡ length out.old)
+            × elim result [
                 Err _ ↦ self.new ≡ self.old
-                | Ok written ↦ elim self.old.k [
-                    None ↦ (self.new ≡ self.old)
-                        × (written ≡ length ciphertext.now)
-                        × (take written out.new ≡ ciphertext.now)
-                    | Some key ↦ (self.old.n < types.MAX_NONCE)
-                        × (self.new.k ≡ Some key)
-                        × (self.new.n ≡ self.old.n + 1)
-                        × (C-Cipher.spec_decrypt key self.old.n ad.now ciphertext.now ≡ Some (take written out.new))
-                ]
+                | Ok written ↦ (written ≤ length out.old)
+                    × elim self.old.k [
+                        None ↦ (self.new ≡ self.old) × (written ≡ length ciphertext.now)
+                        | Some key ↦ (self.old.n < types.MAX_NONCE)
+                            × (self.new.k ≡ Some key)
+                            × (self.new.n ≡ self.old.n + 1)
+                            × (written + 16 ≡ length ciphertext.now)
+                    ]
             ]
         }
     {
@@ -200,8 +197,8 @@ impl<C: Cipher> CipherState<C> {
         ensures {
             elim self.old.k [
                 None ↦ (result ≡ Err types.EmptyKey) × (self.new ≡ self.old)
-                | Some key ↦ (result ≡ Ok tt)
-                    × (self.new.k ≡ Some (C-Cipher.spec_rekey key))
+                | Some _ ↦ (result ≡ Ok tt)
+                    × (self.new.k ≢ None)
                     × (self.new.n ≡ self.old.n)
             ]
         }

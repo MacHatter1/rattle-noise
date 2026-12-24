@@ -201,8 +201,7 @@ impl<C: Cipher, H: Hash, D: Dh> HandshakeCore<C, H, D> {
         let psk_mode = is_psk_mode(next.pattern);
         let mut offset: usize = 0;
 
-        let mut i: usize = 0;
-        while i < tok_list.len {
+        for i in 0..tok_list.len {
             let tok = tok_list.tokens[i];
             match tok {
                 Token::E => {
@@ -210,10 +209,10 @@ impl<C: Cipher, H: Hash, D: Dh> HandshakeCore<C, H, D> {
                         Some(k) => k,
                         None => return Err(NoiseError::MissingKey),
                     };
-                    if offset + DHLEN > MAX_MESSAGE_LEN {
+                    if offset > MAX_MESSAGE_LEN || DHLEN > MAX_MESSAGE_LEN - offset {
                         return Err(NoiseError::MessageTooLong);
                     }
-                    if offset + DHLEN > out.len() {
+                    if offset > out.len() || DHLEN > out.len() - offset {
                         return Err(NoiseError::BufferTooSmall);
                     }
                     let e_pub = D::derive_public(&e_priv);
@@ -232,14 +231,17 @@ impl<C: Cipher, H: Hash, D: Dh> HandshakeCore<C, H, D> {
                         None => return Err(NoiseError::MissingKey),
                     };
                     let slen = if next.ss.has_key() { DHLEN + TAGLEN } else { DHLEN };
-                    if offset + slen > MAX_MESSAGE_LEN {
+                    if offset > MAX_MESSAGE_LEN || slen > MAX_MESSAGE_LEN - offset {
                         return Err(NoiseError::MessageTooLong);
                     }
-                    if offset + slen > out.len() {
+                    if offset > out.len() || slen > out.len() - offset {
                         return Err(NoiseError::BufferTooSmall);
                     }
                     let (_, rest) = out.split_at_mut(offset);
                     let written = next.ss.encrypt_and_hash(&s_pub, rest)?;
+                    if written > MAX_MESSAGE_LEN - offset {
+                        return Err(NoiseError::MessageTooLong);
+                    }
                     offset += written;
                 }
                 Token::Ee => {
@@ -328,20 +330,25 @@ impl<C: Cipher, H: Hash, D: Dh> HandshakeCore<C, H, D> {
                     next.ss.mix_key_and_hash(&psk_val);
                 }
             }
-            i += 1;
         }
 
         let payload_overhead = if next.ss.has_key() { TAGLEN } else { 0 };
+        if offset > MAX_MESSAGE_LEN || payload_overhead > MAX_MESSAGE_LEN - offset {
+            return Err(NoiseError::MessageTooLong);
+        }
         if payload.len() > MAX_MESSAGE_LEN - offset - payload_overhead {
             return Err(NoiseError::MessageTooLong);
         }
         let payload_wire_len = payload.len() + payload_overhead;
-        if offset + payload_wire_len > out.len() {
+        if offset > out.len() || payload_wire_len > out.len() - offset {
             return Err(NoiseError::BufferTooSmall);
         }
 
         let (_, rest) = out.split_at_mut(offset);
         let written = next.ss.encrypt_and_hash(payload, rest)?;
+        if written > MAX_MESSAGE_LEN - offset {
+            return Err(NoiseError::MessageTooLong);
+        }
         offset += written;
         next.step += 1;
 
@@ -379,19 +386,16 @@ impl<C: Cipher, H: Hash, D: Dh> HandshakeCore<C, H, D> {
         let psk_mode = is_psk_mode(next.pattern);
         let mut offset: usize = 0;
 
-        let mut i: usize = 0;
-        while i < tok_list.len {
+        for i in 0..tok_list.len {
             let tok = tok_list.tokens[i];
             match tok {
                 Token::E => {
-                    if message.len() - offset < DHLEN {
+                    if offset > message.len() || DHLEN > message.len() - offset {
                         return Err(NoiseError::MessageTooShort);
                     }
                     let mut re = [0u8; 32];
-                    let mut j: usize = 0;
-                    while j < DHLEN {
+                    for j in 0..DHLEN {
                         re[j] = message[offset + j];
-                        j += 1;
                     }
                     offset += DHLEN;
                     next.re = Some(re);
@@ -402,7 +406,7 @@ impl<C: Cipher, H: Hash, D: Dh> HandshakeCore<C, H, D> {
                 }
                 Token::S => {
                     let slen = if next.ss.has_key() { DHLEN + TAGLEN } else { DHLEN };
-                    if message.len() - offset < slen {
+                    if offset > message.len() || slen > message.len() - offset {
                         return Err(NoiseError::MessageTooShort);
                     }
                     let (_, after_off) = message.split_at(offset);
@@ -498,9 +502,11 @@ impl<C: Cipher, H: Hash, D: Dh> HandshakeCore<C, H, D> {
                     next.ss.mix_key_and_hash(&psk_val);
                 }
             }
-            i += 1;
         }
 
+        if offset > message.len() {
+            return Err(NoiseError::MessageTooShort);
+        }
         let (_, rem) = message.split_at(offset);
         let written = next.ss.decrypt_and_hash(rem, out)?;
         next.step += 1;
@@ -528,25 +534,37 @@ impl<C: Cipher, H: Hash, D: Dh> HandshakeCore<C, H, D> {
 // ---------------------------------------------------------------------------
 
 /// Linear handshake state whose ONLY legal operation is writing the next message.
-#[derive(Drop)]
 pub struct HandshakeWrite<C: Cipher, H: Hash, D: Dh, P, R, S> {
     core: HandshakeCore<C, H, D>,
     _markers: PhantomData<(P, R, S)>,
 }
 
+impl<C: Cipher, H: Hash, D: Dh, P, R, S> Drop for HandshakeWrite<C, H, D, P, R, S> {
+    #[total]
+    fn drop(&mut self) {}
+}
+
 /// Linear handshake state whose ONLY legal operation is reading the next message.
-#[derive(Drop)]
 pub struct HandshakeRead<C: Cipher, H: Hash, D: Dh, P, R, S> {
     core: HandshakeCore<C, H, D>,
     _markers: PhantomData<(P, R, S)>,
 }
 
+impl<C: Cipher, H: Hash, D: Dh, P, R, S> Drop for HandshakeRead<C, H, D, P, R, S> {
+    #[total]
+    fn drop(&mut self) {}
+}
+
 /// Linear completed handshake state whose ONLY legal operation is `into_transport(self)`.
 /// Consuming `self` by move makes post-split handshake reuse unrepresentable at compile time.
-#[derive(Drop)]
 pub struct HandshakeDone<C: Cipher, H: Hash, D: Dh, R> {
     core: HandshakeCore<C, H, D>,
     _role: PhantomData<R>,
+}
+
+impl<C: Cipher, H: Hash, D: Dh, R> Drop for HandshakeDone<C, H, D, R> {
+    #[total]
+    fn drop(&mut self) {}
 }
 
 impl<C: Cipher, H: Hash, D: Dh, R> HandshakeDone<C, H, D, R> {

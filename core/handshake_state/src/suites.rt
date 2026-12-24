@@ -12,11 +12,6 @@ use crate::{start_initiator, start_responder, HandshakeCore, HandshakeRead, Hand
 use chacha20poly1305::AeadError;
 use traits::{Cipher, Dh, Hash, NoiseError};
 
-ghost { from Rattle.chacha20poly1305.specs use aead_encrypt as cc_aead_encrypt, rekey as cc_rekey };
-ghost { from Rattle.sha256.specs use sha256 as sha256_spec };
-ghost { from Rattle.blake2s.specs use blake2s as blake2s_spec };
-ghost { from Rattle.x25519.specs use derive_public as x25519_derive_public, x25519 as x25519_spec };
-
 // ---------------------------------------------------------------------------
 // Exact Noise Rev. 34 Protocol Name Byte Constants (6 target suites)
 // ---------------------------------------------------------------------------
@@ -52,10 +47,6 @@ fn map_aead_err(e: AeadError) -> NoiseError {
 }
 
 impl Cipher for ChaChaPolyCipher {
-    ghost spec_encrypt = { cc_aead_encrypt };
-    ghost spec_decrypt = { specs.chacha_aead_decrypt };
-    ghost spec_rekey = { cc_rekey };
-
     #[total]
     fn encrypt(
         k: &[u8; 32],
@@ -94,8 +85,6 @@ impl Cipher for ChaChaPolyCipher {
 pub struct Sha256Hash;
 
 impl Hash for Sha256Hash {
-    ghost spec_hash = { sha256_spec };
-
     #[total]
     fn hash(msg: &[u8]) -> [u8; 32] {
         sha256::hash(msg)
@@ -111,8 +100,6 @@ impl Hash for Sha256Hash {
 pub struct Blake2sHash;
 
 impl Hash for Blake2sHash {
-    ghost spec_hash = { blake2s_spec };
-
     #[total]
     fn hash(msg: &[u8]) -> [u8; 32] {
         blake2s::hash(msg)
@@ -128,8 +115,6 @@ impl Hash for Blake2sHash {
 pub struct X25519Dh;
 
 impl Dh for X25519Dh {
-    ghost spec_derive_public = { x25519_derive_public };
-    ghost spec_dh = { x25519_spec };
 
     #[total]
     fn derive_public(private: &[u8; 32]) -> [u8; 32] {

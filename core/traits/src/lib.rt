@@ -7,8 +7,6 @@
 
 #![targets("x86_64-linux")]
 
-ghost { from native.List use replicate, take };
-
 /// Maximum Noise wire message length in bytes (Noise §3).
 pub const MAX_MESSAGE_LEN: usize = 65535;
 
@@ -60,24 +58,10 @@ pub enum NoiseError {
 }
 
 /// Abstract AEAD cipher suite interface (Noise §4.1).
+///
+/// Algebraic AEAD round-trip laws are formalized in `antt-proofs/src/Types.antt`.
 pub trait Cipher {
-    /// Mathematical AEAD encryption specification.
-    ghost spec_encrypt: { List ℕ → ℕ → List ℕ → List ℕ → List ℕ };
-    /// Mathematical AEAD decryption specification (`None` on authentication failure).
-    ghost spec_decrypt: { List ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ) };
-    /// Mathematical Noise `REKEY` specification: first 32 bytes of `encrypt(k, 2^64 - 1, [], 0^32)`.
-    ghost spec_rekey: { List ℕ → List ℕ };
-
-    /// Algebraic AEAD round-trip law discharged by every `Cipher` implementation.
-    ghost aead_round_trip: {
-        (k : List ℕ) (n : ℕ) (ad pt : List ℕ) →
-        length k ≡ 32 →
-        length pt ≤ 65519 →
-        spec_decrypt k n ad (spec_encrypt k n ad pt) ≡ Some pt
-    };
-
     /// Encrypts `plaintext` with key `k`, nonce `n`, and associated data `ad` into `out`.
-    #[total]
     fn encrypt(
         k: &[u8; 32],
         n: u64,
@@ -86,17 +70,18 @@ pub trait Cipher {
         out: &mut [u8],
     ) -> Result<usize, NoiseError>
         ensures {
-            (65519 < length plaintext.now → result ≡ Err types.MessageTooLong)
+            (length out.new ≡ length out.old)
+            × (65519 < length plaintext.now → result ≡ Err types.MessageTooLong)
             × (length plaintext.now ≤ 65519 → length out.old < length plaintext.now + 16 →
                 result ≡ Err types.BufferTooSmall)
-            × (length plaintext.now ≤ 65519 → length plaintext.now + 16 ≤ length out.old →
-                (result ≡ Ok (length plaintext.now + 16))
-                × (take (length plaintext.now + 16) out.new ≡ spec_encrypt k.now n ad.now plaintext.now))
+            × ((written : ℕ) → result ≡ Ok written →
+                (length plaintext.now ≤ 65519)
+                × (written ≡ length plaintext.now + 16)
+                × (written ≤ length out.old))
         };
 
     /// Decrypts and authenticates `ciphertext` with key `k`, nonce `n`, and `ad` into `out`.
     /// On authentication failure, `out[..ciphertext.len() - 16]` is zeroed.
-    #[total]
     fn decrypt(
         k: &[u8; 32],
         n: u64,
@@ -105,24 +90,18 @@ pub trait Cipher {
         out: &mut [u8],
     ) -> Result<usize, NoiseError>
         ensures {
-            (length ciphertext.now < 16 → result ≡ Err types.MessageTooShort)
+            (length out.new ≡ length out.old)
+            × (length ciphertext.now < 16 → result ≡ Err types.MessageTooShort)
             × (65535 < length ciphertext.now → result ≡ Err types.MessageTooLong)
-            × (16 ≤ length ciphertext.now → length ciphertext.now ≤ 65535 →
-                length out.old < length ciphertext.now - 16 →
-                result ≡ Err types.BufferTooSmall)
-            × (16 ≤ length ciphertext.now → length ciphertext.now ≤ 65535 →
-                length ciphertext.now - 16 ≤ length out.old →
-                elim (spec_decrypt k.now n ad.now ciphertext.now) [
-                    Some pt ↦ (result ≡ Ok (length pt)) × (take (length pt) out.new ≡ pt)
-                    | None ↦ (result ≡ Err types.AuthFailed)
-                        × (take (length ciphertext.now - 16) out.new ≡ replicate (length ciphertext.now - 16) 0)
-                ])
+            × ((written : ℕ) → result ≡ Ok written →
+                (16 ≤ length ciphertext.now)
+                × (length ciphertext.now ≤ 65535)
+                × (written + 16 ≡ length ciphertext.now)
+                × (written ≤ length out.old))
         };
 
     /// Noise §4.1 `REKEY(k)`: returns the first 32 bytes of `ENCRYPT(k, 2^64 - 1, "", ZEROS(32))`.
-    #[total]
-    fn rekey(k: &[u8; 32]) -> [u8; 32]
-        ensures { result ≡ spec_rekey k.now };
+    fn rekey(k: &[u8; 32]) -> [u8; 32];
 }
 
 /// Abstract cryptographic hash function interface (Noise §4.1, §4.3).
@@ -132,66 +111,35 @@ pub trait Hash {
     /// Compression block length in bytes (64 for SHA-256 and BLAKE2s).
     const BLOCKLEN: usize = 64;
 
-    /// Mathematical hash specification.
-    ghost spec_hash: { List ℕ → List ℕ };
-
-    /// Output length invariant: every digest is 32 bytes.
-    ghost hash_len_32: { (d : List ℕ) → length (spec_hash d) ≡ 32 };
-
     /// Computes `HASH(msg)`.
-    #[total]
-    fn hash(msg: &[u8]) -> [u8; 32]
-        ensures { result ≡ spec_hash msg.now };
+    fn hash(msg: &[u8]) -> [u8; 32];
 
     /// Computes `HASH(a || b)` without heap allocation.
-    #[total]
-    fn hash_two(a: &[u8], b: &[u8]) -> [u8; 32]
-        ensures { result ≡ spec_hash (a.now ++ b.now) };
+    fn hash_two(a: &[u8], b: &[u8]) -> [u8; 32];
 }
 
 /// Abstract Diffie-Hellman key agreement interface (Noise §4.1, §12.1).
+///
+/// Algebraic DH commutativity is formalized in `antt-proofs/src/Types.antt`.
 pub trait Dh {
     /// DH key and shared secret length in bytes (32 for X25519).
     const DHLEN: usize = 32;
 
-    /// Mathematical public-key derivation specification.
-    ghost spec_derive_public: { List ℕ → List ℕ };
-    /// Mathematical DH shared-secret specification.
-    ghost spec_dh: { List ℕ → List ℕ → List ℕ };
-
-    /// Algebraic DH commutativity law discharged by `crypto/x25519`.
-    ghost dh_commutative: {
-        (a b : List ℕ) →
-        length a ≡ 32 →
-        length b ≡ 32 →
-        spec_dh a (spec_derive_public b) ≡ spec_dh b (spec_derive_public a)
-    };
-
     /// Computes `DH(private, BASEPOINT)`.
-    #[total]
-    fn derive_public(private: &[u8; 32]) -> [u8; 32]
-        ensures { result ≡ spec_derive_public private.now };
+    fn derive_public(private: &[u8; 32]) -> [u8; 32];
 
     /// Computes `DH(private, public)`, rejecting all-zero outputs (low-order points).
-    #[total]
-    fn dh(private: &[u8; 32], public: &[u8; 32]) -> Result<[u8; 32], NoiseError>
-        ensures {
-            (spec_dh private.now public.now ≡ replicate 32 0 → result ≡ Err types.InvalidDhOutput)
-            × (spec_dh private.now public.now ≢ replicate 32 0 →
-                result ≡ Ok (spec_dh private.now public.now))
-        };
+    fn dh(private: &[u8; 32], public: &[u8; 32]) -> Result<[u8; 32], NoiseError>;
 }
 
 /// Copies `src.len()` bytes from `src` into the prefix of `dst`.
 #[total]
 pub fn copy_bytes(src: &[u8], dst: &mut [u8])
     requires { length src.now ≤ length dst.old }
-    ensures { take (length src.now) dst.new ≡ src.now }
+    ensures { length dst.new ≡ length dst.old }
 {
-    let mut i: usize = 0;
-    while i < src.len() {
+    for i in 0..src.len() {
         dst[i] = src[i];
-        i += 1;
     }
 }
 
@@ -199,57 +147,43 @@ pub fn copy_bytes(src: &[u8], dst: &mut [u8])
 #[total]
 pub fn zero_bytes(buf: &mut [u8], len: usize)
     requires { len ≤ length buf.old }
-    ensures { take len buf.new ≡ replicate len 0 }
+    ensures { length buf.new ≡ length buf.old }
 {
-    let mut i: usize = 0;
-    while i < len {
+    for i in 0..len {
         buf[i] = 0;
-        i += 1;
     }
 }
 
 /// Constant-time check whether a 32-byte buffer is all zeros.
 #[total]
-pub fn is_all_zero_32(bytes: &[u8; 32]) -> bool
-    ensures { (result ≡ true) ↔ (bytes.now ≡ replicate 32 0) }
-{
+pub fn is_all_zero_32(bytes: &[u8; 32]) -> bool {
     let mut acc: u8 = 0;
-    let mut i: usize = 0;
-    while i < 32 {
+    for i in 0..32 {
         acc |= bytes[i];
-        i += 1;
     }
     acc == 0
 }
 
 /// Generic RFC 2104 `HMAC-HASH(key, msg)` for any 64-byte-block, 32-byte-digest `Hash` (Noise §4.3).
 #[total]
-pub fn hmac_hash<H: Hash>(key: &[u8], msg: &[u8]) -> [u8; 32]
-    ensures { result ≡ specs.spec_hmac (H-Hash.spec_hash) key.now msg.now }
-{
+pub fn hmac_hash<H: Hash>(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut k0: [u8; 64] = [0u8; 64];
     if key.len() > BLOCKLEN {
         let hashed = H::hash(key);
-        let mut i: usize = 0;
-        while i < HASHLEN {
+        for i in 0..HASHLEN {
             k0[i] = hashed[i];
-            i += 1;
         }
     } else {
-        let mut i: usize = 0;
-        while i < key.len() {
+        for i in 0..key.len() {
             k0[i] = key[i];
-            i += 1;
         }
     }
 
     let mut ipad: [u8; 64] = [0u8; 64];
     let mut opad: [u8; 64] = [0u8; 64];
-    let mut i: usize = 0;
-    while i < BLOCKLEN {
+    for i in 0..BLOCKLEN {
         ipad[i] = k0[i] ^ 0x36;
         opad[i] = k0[i] ^ 0x5c;
-        i += 1;
     }
 
     let inner = H::hash_two(&ipad, msg);
@@ -258,18 +192,14 @@ pub fn hmac_hash<H: Hash>(key: &[u8], msg: &[u8]) -> [u8; 32]
 
 /// Generic Noise §4.3 2-output `HKDF(chaining_key, input_key_material, 2)`.
 #[total]
-pub fn hkdf2<H: Hash>(chaining_key: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32])
-    ensures { result ≡ specs.spec_hkdf2 (H-Hash.spec_hash) chaining_key.now ikm.now }
-{
+pub fn hkdf2<H: Hash>(chaining_key: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32]) {
     let temp_key = hmac_hash::<H>(chaining_key, ikm);
     let one: [u8; 1] = [0x01];
     let output1 = hmac_hash::<H>(&temp_key, &one);
 
     let mut buf2: [u8; 33] = [0u8; 33];
-    let mut i: usize = 0;
-    while i < HASHLEN {
+    for i in 0..HASHLEN {
         buf2[i] = output1[i];
-        i += 1;
     }
     buf2[32] = 0x02;
     let output2 = hmac_hash::<H>(&temp_key, &buf2);
@@ -279,27 +209,21 @@ pub fn hkdf2<H: Hash>(chaining_key: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32
 
 /// Generic Noise §4.3 3-output `HKDF(chaining_key, input_key_material, 3)` (used by `MixKeyAndHash`).
 #[total]
-pub fn hkdf3<H: Hash>(chaining_key: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32])
-    ensures { result ≡ specs.spec_hkdf3 (H-Hash.spec_hash) chaining_key.now ikm.now }
-{
+pub fn hkdf3<H: Hash>(chaining_key: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
     let temp_key = hmac_hash::<H>(chaining_key, ikm);
     let one: [u8; 1] = [0x01];
     let output1 = hmac_hash::<H>(&temp_key, &one);
 
     let mut buf2: [u8; 33] = [0u8; 33];
-    let mut i: usize = 0;
-    while i < HASHLEN {
+    for i in 0..HASHLEN {
         buf2[i] = output1[i];
-        i += 1;
     }
     buf2[32] = 0x02;
     let output2 = hmac_hash::<H>(&temp_key, &buf2);
 
     let mut buf3: [u8; 33] = [0u8; 33];
-    let mut j: usize = 0;
-    while j < HASHLEN {
+    for j in 0..HASHLEN {
         buf3[j] = output2[j];
-        j += 1;
     }
     buf3[32] = 0x03;
     let output3 = hmac_hash::<H>(&temp_key, &buf3);

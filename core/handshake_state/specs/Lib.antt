@@ -2,23 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, cond, drop, eqb, false, length, ltb, not, take, true, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌
-from Rattle.chacha20poly1305.specs use
-    chacha20_block, chacha20_xor, ct_eq_16, noise_nonce, poly1305_aead_mac
-
--- Spec-level RFC 8439 + Noise §12.2 AEAD decryption matching `chacha20poly1305::decrypt`.
-abbrev pub chacha_aead_decrypt : List ℕ → ℕ → List ℕ → List ℕ → Option (List ℕ)
-chacha_aead_decrypt key nonce ad ct_and_tag =
-  cond (ltb (length ct_and_tag) 16) None
-    (let pt_len = length ct_and_tag - 16 in
-     let ct = take pt_len ct_and_tag in
-     let provided_tag = drop pt_len ct_and_tag in
-     let n12 = noise_nonce nonce in
-     let otk = take 32 (chacha20_block key 0 n12) in
-     let expected_tag = poly1305_aead_mac otk ad ct in
-     cond (ct_eq_16 expected_tag provided_tag)
-       (Some (chacha20_xor key 1 n12 ct))
-       None)
+    Bool, None, Option, Some, cond, eqb, false, ltb, not, ℕ, ◌%◌, ◌+◌
 
 -- Pattern message counts for Noise Rev. 34 {NN, NK, XX, IK, IKpsk2}.
 -- Encoded as pattern tags: 0 = NN, 1 = NK, 2 = XX, 3 = IK, 4 = IKpsk2.

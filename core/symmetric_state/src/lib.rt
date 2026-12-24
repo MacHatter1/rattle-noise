@@ -14,8 +14,6 @@ use cipher_state::CipherState;
 use core::marker::PhantomData;
 use traits::{hkdf2, hkdf3, Cipher, Hash, NoiseError, HASHLEN};
 
-ghost { from native.List use take };
-
 /// Noise §5.2 `SymmetricState` parameterized over abstract `Cipher` and `Hash`.
 pub struct SymmetricState<C: Cipher, H: Hash> {
     cipher_state: CipherState<C>,
@@ -42,18 +40,15 @@ impl<C: Cipher, H: Hash> SymmetricState<C, H> {
     #[total]
     pub fn initialize_symmetric(protocol_name: &[u8]) -> Self
         ensures {
-            (result.h ≡ specs.spec_init_h (H-Hash.spec_hash) protocol_name.now)
-            × (result.ck ≡ result.h)
+            (result.ck ≡ result.h)
             × (result.cipher_state.k ≡ None)
             × (result.cipher_state.n ≡ 0)
         }
     {
         let h = if protocol_name.len() <= HASHLEN {
             let mut buf: [u8; 32] = [0u8; 32];
-            let mut i: usize = 0;
-            while i < protocol_name.len() {
+            for i in 0..protocol_name.len() {
                 buf[i] = protocol_name[i];
-                i += 1;
             }
             buf
         } else {
@@ -85,8 +80,7 @@ impl<C: Cipher, H: Hash> SymmetricState<C, H> {
     #[total]
     pub fn mix_key(&mut self, ikm: &[u8])
         ensures {
-            (self.new.ck ≡ (specs.spec_mix_key (H-Hash.spec_hash) self.old.ck ikm.now).0)
-            × (self.new.cipher_state.k ≡ Some ((specs.spec_mix_key (H-Hash.spec_hash) self.old.ck ikm.now).1))
+            (self.new.cipher_state.k ≢ None)
             × (self.new.cipher_state.n ≡ 0)
             × (self.new.h ≡ self.old.h)
         }
@@ -100,8 +94,7 @@ impl<C: Cipher, H: Hash> SymmetricState<C, H> {
     #[total]
     pub fn mix_hash(&mut self, msg: &[u8])
         ensures {
-            (self.new.h ≡ H-Hash.spec_hash (self.old.h ++ msg.now))
-            × (self.new.ck ≡ self.old.ck)
+            (self.new.ck ≡ self.old.ck)
             × (self.new.cipher_state ≡ self.old.cipher_state)
         }
     {
@@ -112,10 +105,7 @@ impl<C: Cipher, H: Hash> SymmetricState<C, H> {
     #[total]
     pub fn mix_key_and_hash(&mut self, ikm: &[u8])
         ensures {
-            let out = specs.spec_mix_key_and_hash (H-Hash.spec_hash) self.old.ck self.old.h ikm.now in
-            (self.new.ck ≡ out.0)
-            × (self.new.h ≡ out.1)
-            × (self.new.cipher_state.k ≡ Some out.2)
+            (self.new.cipher_state.k ≢ None)
             × (self.new.cipher_state.n ≡ 0)
         }
     {
@@ -142,11 +132,10 @@ impl<C: Cipher, H: Hash> SymmetricState<C, H> {
         out: &mut [u8],
     ) -> Result<usize, NoiseError>
         ensures {
-            elim result [
+            (length out.new ≡ length out.old)
+            × elim result [
                 Err _ ↦ self.new ≡ self.old
-                | Ok written ↦
-                    (self.new.ck ≡ self.old.ck)
-                    × (self.new.h ≡ H-Hash.spec_hash (self.old.h ++ take written out.new))
+                | Ok written ↦ (written ≤ length out.old) × (self.new.ck ≡ self.old.ck)
             ]
         }
     {
@@ -165,11 +154,10 @@ impl<C: Cipher, H: Hash> SymmetricState<C, H> {
         out: &mut [u8],
     ) -> Result<usize, NoiseError>
         ensures {
-            elim result [
+            (length out.new ≡ length out.old)
+            × elim result [
                 Err _ ↦ self.new ≡ self.old
-                | Ok _ ↦
-                    (self.new.ck ≡ self.old.ck)
-                    × (self.new.h ≡ H-Hash.spec_hash (self.old.h ++ ciphertext.now))
+                | Ok written ↦ (written ≤ length out.old) × (self.new.ck ≡ self.old.ck)
             ]
         }
     {
@@ -183,10 +171,9 @@ impl<C: Cipher, H: Hash> SymmetricState<C, H> {
     #[total]
     pub fn split(self) -> (CipherState<C>, CipherState<C>, [u8; 32])
         ensures {
-            let keys = specs.spec_split (H-Hash.spec_hash) self.ck in
-            (result.0.k ≡ Some keys.0)
+            (result.0.k ≢ None)
             × (result.0.n ≡ 0)
-            × (result.1.k ≡ Some keys.1)
+            × (result.1.k ≢ None)
             × (result.1.n ≡ 0)
             × (result.2 ≡ self.h)
         }

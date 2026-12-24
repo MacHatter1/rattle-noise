@@ -1,0 +1,73 @@
+-- Copyright 2026 rattle-noise contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.chacha20poly1305.specs use vec4_bounded, vec5_bounded
+use Rattle.chacha20poly1305.crate.given {𝓁} as given
+
+abbrev pub ct_eq_16 : given.ct_eq_16-given
+ct_eq_16 = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub zeroize_prefix : given.zeroize_prefix-given
+zeroize_prefix = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub chacha20_block : given.chacha20_block-given
+chacha20_block = record {
+  loop-round = λ _. ⊤;
+  loop-round-measure = λ now. 10 - now.round;
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub chacha20_xor : given.chacha20_xor-given
+chacha20_xor = record {
+  loop-offset = λ _. ⊤;
+  loop-offset-measure = λ now. now.len - now.offset;
+  loop-j = λ _. ⊤;
+  loop-j-measure = λ now. now.chunk - now.j;
+}
+
+abbrev pub impl-Poly1305State-absorb_padded16 : given.impl-Poly1305State-absorb_padded16-given
+impl-Poly1305State-absorb_padded16 = record {
+  loop-offset = λ now.
+    vec5_bounded now.self.old.r 67108864
+    × vec4_bounded now.self.old.s5 335544320
+    × vec5_bounded now.self.old.h 134217728;
+  loop-offset-measure = λ now. now.len - now.offset;
+  loop-j = λ _. ⊤;
+  loop-j-measure = λ now. now.chunk - now.j;
+}
+
+abbrev pub poly1305_key_gen : given.poly1305_key_gen-given
+poly1305_key_gen = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub encrypt : given.encrypt-given
+encrypt = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub decrypt : given.decrypt-given
+decrypt = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub rekey : given.rekey-given
+rekey = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+}

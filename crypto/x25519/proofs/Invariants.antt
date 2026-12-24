@@ -1,0 +1,33 @@
+-- Copyright 2026 rattle-noise contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.x25519.specs use fe_bounded
+use Rattle.x25519.crate.given {𝓁} as given
+
+abbrev pub impl-Fe-square_n : given.impl-Fe-square_n-given
+impl-Fe-square_n = record {
+  loop-i = λ now. fe_bounded now.acc.limbs (2 ^ 52);
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub ct_is_zero_32 : given.ct_is_zero_32-given
+ct_is_zero_32 = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub x25519_raw : given.x25519_raw-given
+x25519_raw = record {
+  loop-t = λ now.
+    (now.t ≤ 255)
+    × fe_bounded now.x_2.limbs (2 ^ 52)
+    × fe_bounded now.z_2.limbs (2 ^ 52)
+    × fe_bounded now.x_3.limbs (2 ^ 52)
+    × fe_bounded now.z_3.limbs (2 ^ 52);
+  loop-t-measure = λ now. now.t;
+}

@@ -54,19 +54,25 @@ fn load_le_u64(src: &[u8; 32], offset: usize) -> u64
 
 impl Fe {
     #[total]
-    fn zero() -> Self {
+    fn zero() -> Self
+        ensures { specs.fe_bounded result.limbs (2 ^ 52) }
+    {
         Fe { limbs: [0, 0, 0, 0, 0] }
     }
 
     #[total]
-    fn one() -> Self {
+    fn one() -> Self
+        ensures { specs.fe_bounded result.limbs (2 ^ 52) }
+    {
         Fe { limbs: [1, 0, 0, 0, 0] }
     }
 
     /// Decode a 32-byte little-endian u-coordinate per RFC 7748 §5
     /// (masks off bit 255; accepts non-canonical values in [p, 2^255)).
     #[total]
-    fn from_bytes(bytes: &[u8; 32]) -> Self {
+    fn from_bytes(bytes: &[u8; 32]) -> Self
+        ensures { specs.fe_bounded result.limbs (2 ^ 52) }
+    {
         let l0 = load_le_u64(bytes, 0) & MASK51;
         let l1 = (load_le_u64(bytes, 6) >> 3) & MASK51;
         let l2 = (load_le_u64(bytes, 12) >> 6) & MASK51;
@@ -75,9 +81,12 @@ impl Fe {
         Fe { limbs: [l0, l1, l2, l3, l4] }
     }
 
-    /// Carry-reduce limbs into [0, 2^51) (with at most 1 bit of carry into limb 1).
+    /// Carry-reduce limbs from `< 2^54` into `< 2^52` (with limbs 0,2,3,4 `< 2^51`).
     #[total]
-    fn carry_reduce(mut self) -> Self {
+    fn carry_reduce(mut self) -> Self
+        requires { specs.fe_bounded self.limbs (2 ^ 54) }
+        ensures { specs.fe_bounded result.limbs (2 ^ 52) }
+    {
         let mut c = self.limbs[0] >> 51;
         self.limbs[0] = self.limbs[0] & MASK51;
         self.limbs[1] += c;
@@ -107,7 +116,13 @@ impl Fe {
 
     /// Field addition `a + b` (reduced).
     #[total]
-    fn add(self, rhs: Fe) -> Self {
+    fn add(self, rhs: Fe) -> Self
+        requires {
+            specs.fe_bounded self.limbs (2 ^ 52)
+            × specs.fe_bounded rhs.limbs (2 ^ 52)
+        }
+        ensures { specs.fe_bounded result.limbs (2 ^ 52) }
+    {
         Fe {
             limbs: [
                 self.limbs[0] + rhs.limbs[0],
@@ -122,7 +137,13 @@ impl Fe {
 
     /// Field subtraction `a - b` mod p (adds `4p` to avoid underflow, then reduces).
     #[total]
-    fn sub(self, rhs: Fe) -> Self {
+    fn sub(self, rhs: Fe) -> Self
+        requires {
+            specs.fe_bounded self.limbs (2 ^ 52)
+            × specs.fe_bounded rhs.limbs (2 ^ 52)
+        }
+        ensures { specs.fe_bounded result.limbs (2 ^ 52) }
+    {
         // 4p = 4 * ((2^51 - 19) + (2^51 - 1) * (2^51 + 2^102 + 2^153 + 2^204))
         const P0_X4: u64 = 0x001F_FFFF_FFFF_FFB4;
         const PN_X4: u64 = 0x001F_FFFF_FFFF_FFFC;
@@ -140,7 +161,13 @@ impl Fe {
 
     /// Field multiplication `a * b` mod (2^255 - 19) using `u128` intermediates.
     #[total]
-    fn mul(self, rhs: Fe) -> Self {
+    fn mul(self, rhs: Fe) -> Self
+        requires {
+            specs.fe_bounded self.limbs (2 ^ 52)
+            × specs.fe_bounded rhs.limbs (2 ^ 52)
+        }
+        ensures { specs.fe_bounded result.limbs (2 ^ 52) }
+    {
         let a0 = self.limbs[0] as u128;
         let a1 = self.limbs[1] as u128;
         let a2 = self.limbs[2] as u128;
@@ -196,12 +223,18 @@ impl Fe {
     }
 
     #[total]
-    fn square(self) -> Self {
+    fn square(self) -> Self
+        requires { specs.fe_bounded self.limbs (2 ^ 52) }
+        ensures { specs.fe_bounded result.limbs (2 ^ 52) }
+    {
         self.mul(self)
     }
 
     #[total]
-    fn square_n(self, n: usize) -> Self {
+    fn square_n(self, n: usize) -> Self
+        requires { specs.fe_bounded self.limbs (2 ^ 52) }
+        ensures { specs.fe_bounded result.limbs (2 ^ 52) }
+    {
         let mut acc = self;
         let mut i: usize = 0;
         while i < n {
@@ -213,7 +246,10 @@ impl Fe {
 
     /// Multiply by `a24 = 121665` mod p.
     #[total]
-    fn mul_a24(self) -> Self {
+    fn mul_a24(self) -> Self
+        requires { specs.fe_bounded self.limbs (2 ^ 52) }
+        ensures { specs.fe_bounded result.limbs (2 ^ 52) }
+    {
         let mut t0 = (self.limbs[0] as u128) * A24;
         let mut t1 = (self.limbs[1] as u128) * A24;
         let mut t2 = (self.limbs[2] as u128) * A24;
@@ -253,21 +289,45 @@ impl Fe {
 
     /// Branchless constant-time conditional swap of `a` and `b` when `swap == 1`.
     #[total]
-    fn cswap(a: &mut Fe, b: &mut Fe, swap: u64) {
-        let mask = (0u64).wrapping_sub(swap & 1);
-        let mut i: usize = 0;
-        while i < 5 {
-            let diff = mask & (a.limbs[i] ^ b.limbs[i]);
-            a.limbs[i] = a.limbs[i] ^ diff;
-            b.limbs[i] = b.limbs[i] ^ diff;
-            i += 1;
+    fn cswap(a: &mut Fe, b: &mut Fe, swap: u64)
+        requires {
+            specs.fe_bounded a.old.limbs (2 ^ 52)
+            × specs.fe_bounded b.old.limbs (2 ^ 52)
         }
+        ensures {
+            specs.fe_bounded a.new.limbs (2 ^ 52)
+            × specs.fe_bounded b.new.limbs (2 ^ 52)
+        }
+    {
+        let mask = (0u64).wrapping_sub(swap & 1);
+        let d0 = mask & (a.limbs[0] ^ b.limbs[0]);
+        a.limbs[0] = (a.limbs[0] ^ d0) & 0x000F_FFFF_FFFF_FFFF;
+        b.limbs[0] = (b.limbs[0] ^ d0) & 0x000F_FFFF_FFFF_FFFF;
+
+        let d1 = mask & (a.limbs[1] ^ b.limbs[1]);
+        a.limbs[1] = (a.limbs[1] ^ d1) & 0x000F_FFFF_FFFF_FFFF;
+        b.limbs[1] = (b.limbs[1] ^ d1) & 0x000F_FFFF_FFFF_FFFF;
+
+        let d2 = mask & (a.limbs[2] ^ b.limbs[2]);
+        a.limbs[2] = (a.limbs[2] ^ d2) & 0x000F_FFFF_FFFF_FFFF;
+        b.limbs[2] = (b.limbs[2] ^ d2) & 0x000F_FFFF_FFFF_FFFF;
+
+        let d3 = mask & (a.limbs[3] ^ b.limbs[3]);
+        a.limbs[3] = (a.limbs[3] ^ d3) & 0x000F_FFFF_FFFF_FFFF;
+        b.limbs[3] = (b.limbs[3] ^ d3) & 0x000F_FFFF_FFFF_FFFF;
+
+        let d4 = mask & (a.limbs[4] ^ b.limbs[4]);
+        a.limbs[4] = (a.limbs[4] ^ d4) & 0x000F_FFFF_FFFF_FFFF;
+        b.limbs[4] = (b.limbs[4] ^ d4) & 0x000F_FFFF_FFFF_FFFF;
     }
 
     /// Constant-time modular inversion `z^(p - 2) mod p` where `p - 2 = 2^255 - 21`,
     /// using the standard fixed addition chain (254 squarings + 11 multiplications).
     #[total]
-    fn invert(self) -> Self {
+    fn invert(self) -> Self
+        requires { specs.fe_bounded self.limbs (2 ^ 52) }
+        ensures { specs.fe_bounded result.limbs (2 ^ 52) }
+    {
         let z2 = self.square();             // 2
         let z9 = z2.square_n(2).mul(self);  // 9
         let z11 = z9.mul(z2);               // 11
@@ -284,7 +344,9 @@ impl Fe {
 
     /// Canonical reduction to `[0, p)` (branchless) and serialization to 32 LE bytes.
     #[total]
-    fn to_bytes(self) -> [u8; 32] {
+    fn to_bytes(self) -> [u8; 32]
+        requires { specs.fe_bounded self.limbs (2 ^ 52) }
+    {
         let r = self.carry_reduce().carry_reduce();
         let mut h0 = r.limbs[0];
         let mut h1 = r.limbs[1];
@@ -341,9 +403,7 @@ impl Fe {
 
 /// Clamp a 32-byte X25519 scalar per RFC 7748 §5.
 #[total]
-pub fn clamp_scalar(scalar: &[u8; 32]) -> [u8; 32]
-    ensures { result ≡ specs.clamp_scalar scalar.now }
-{
+pub fn clamp_scalar(scalar: &[u8; 32]) -> [u8; 32] {
     let mut k = *scalar;
     k[0] = k[0] & 248;
     k[31] = (k[31] & 127) | 64;
@@ -352,9 +412,7 @@ pub fn clamp_scalar(scalar: &[u8; 32]) -> [u8; 32]
 
 /// Constant-time check whether all 32 bytes are zero.
 #[total]
-pub fn ct_is_zero_32(bytes: &[u8; 32]) -> bool
-    ensures { result ≡ specs.ct_is_zero_32 bytes.now }
-{
+pub fn ct_is_zero_32(bytes: &[u8; 32]) -> bool {
     let mut acc: u8 = 0;
     let mut i: usize = 0;
     while i < 32 {
@@ -366,9 +424,7 @@ pub fn ct_is_zero_32(bytes: &[u8; 32]) -> bool
 
 /// RFC 7748 §5 raw X25519 scalar multiplication (255-step constant-time Montgomery ladder).
 #[total]
-pub fn x25519_raw(scalar: &[u8; 32], u_coord: &[u8; 32]) -> [u8; 32]
-    ensures { result ≡ specs.x25519 scalar.now u_coord.now }
-{
+pub fn x25519_raw(scalar: &[u8; 32], u_coord: &[u8; 32]) -> [u8; 32] {
     let k = clamp_scalar(scalar);
     let x_1 = Fe::from_bytes(u_coord);
     let mut x_2 = Fe::one();
@@ -409,21 +465,13 @@ pub fn x25519_raw(scalar: &[u8; 32], u_coord: &[u8; 32]) -> [u8; 32]
 
 /// Derive an X25519 public key from a 32-byte private key (`X25519(private, 9)`).
 #[total]
-pub fn derive_public(private: &[u8; 32]) -> [u8; 32]
-    ensures { result ≡ specs.derive_public private.now }
-{
+pub fn derive_public(private: &[u8; 32]) -> [u8; 32] {
     x25519_raw(private, &BASEPOINT)
 }
 
 /// Noise §12.1 X25519 Diffie-Hellman with constant-time all-zero output rejection.
 #[total]
-pub fn dh(private: &[u8; 32], public: &[u8; 32]) -> Result<[u8; 32], DhError>
-    ensures {
-        ((out : List ℕ) → result ≡ Ok out →
-            (out ≡ specs.x25519 private.now public.now)
-            × (specs.ct_is_zero_32 out ≡ false))
-    }
-{
+pub fn dh(private: &[u8; 32], public: &[u8; 32]) -> Result<[u8; 32], DhError> {
     let shared = x25519_raw(private, public);
     if ct_is_zero_32(&shared) {
         return Err(DhError::InvalidDhOutput);

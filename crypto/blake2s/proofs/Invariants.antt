@@ -1,0 +1,57 @@
+-- Copyright 2026 rattle-noise contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from RattleGenerated.Prelude use length, ⊤
+use Rattle.blake2s.crate.given {𝓁} as given
+
+abbrev pub compress : given.compress-given
+compress = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 16 - now.i;
+  loop-round = λ _. ⊤;
+  loop-round-measure = λ now. 10 - now.round;
+  loop-j = λ _. ⊤;
+  loop-j-measure = λ now. 8 - now.j;
+}
+
+abbrev pub impl-Blake2sHasher-update : given.impl-Blake2sHasher-update-given
+impl-Blake2sHasher-update = record {
+  loop-offset = λ now. now.self.old.buf_len ≤ 64;
+  loop-offset-measure = λ now. now.len - now.offset;
+}
+
+abbrev pub impl-Blake2sHasher-finalize : given.impl-Blake2sHasher-finalize-given
+impl-Blake2sHasher-finalize = record {
+  loop-self = λ _. ⊤;
+  loop-self-measure = λ now. 64 - now.self.buf_len;
+  loop-w = λ _. ⊤;
+  loop-w-measure = λ now. 8 - now.w;
+}
+
+abbrev pub hmac_blake2s : given.hmac_blake2s-given
+hmac_blake2s = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+  loop-i-else-len-gt64 = λ _. ⊤;
+  loop-i-else-len-gt64-measure = λ now. length now.key - now.i;
+  loop-i-2 = λ _. ⊤;
+  loop-i-2-measure = λ now. 64 - now.i;
+}
+
+abbrev pub hkdf_blake2s_2 : given.hkdf_blake2s_2-given
+hkdf_blake2s_2 = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+}
+
+abbrev pub hkdf_blake2s_3 : given.hkdf_blake2s_3-given
+hkdf_blake2s_3 = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. 32 - now.i;
+  loop-j = λ _. ⊤;
+  loop-j-measure = λ now. 32 - now.j;
+}

@@ -4,7 +4,7 @@
 -- Mathematical specification for RFC 8439 ChaCha20-Poly1305 and Noise §12.2 REKEY.
 -- Self-contained pure AnTT specification (verifiable with `toolchain/antt.sh`).
 
-from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bits use bit_xor_self, bit_xor_assoc, bit_xor-zero
 from native.Bool use eqb
 from native.List use get_or, length, replicate, set, take, drop
@@ -196,3 +196,15 @@ ct_diff_loop_self (suc k) a =
 
 pub ct_eq_16_refl : (a : List ℕ) → ct_eq_16 a a ≡ true
 ct_eq_16_refl a = ap (λ x. eqb x 0) (ct_diff_loop_self 16 a)
+
+-- ---- Poly1305 limb-bound predicates (used by Rattle overflow proofs)
+
+abbrev pub vec5_bounded : List ℕ → ℕ → Type 0
+vec5_bounded xs bound =
+  (get_or xs 0 0 < bound) × (get_or xs 1 0 < bound) × (get_or xs 2 0 < bound)
+  × (get_or xs 3 0 < bound) × (get_or xs 4 0 < bound)
+
+abbrev pub vec4_bounded : List ℕ → ℕ → Type 0
+vec4_bounded xs bound =
+  (get_or xs 0 0 < bound) × (get_or xs 1 0 < bound)
+  × (get_or xs 2 0 < bound) × (get_or xs 3 0 < bound)

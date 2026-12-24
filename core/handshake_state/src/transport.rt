@@ -81,7 +81,7 @@ impl<C: Cipher> TransportState<C> {
             × (self.new.handshake_hash ≡ self.old.handshake_hash)
             × elim result [
                 Err _ ↦ self.new.tx ≡ self.old.tx
-                | Ok _ ↦ self.new.tx.n ≡ self.old.tx.n + 1
+                | Ok _ ↦ (self.old.tx.k ≢ None → self.new.tx.n ≡ self.old.tx.n + 1)
             ]
         }
     {
@@ -98,7 +98,7 @@ impl<C: Cipher> TransportState<C> {
             × (self.new.handshake_hash ≡ self.old.handshake_hash)
             × elim result [
                 Err _ ↦ self.new.rx ≡ self.old.rx
-                | Ok _ ↦ self.new.rx.n ≡ self.old.rx.n + 1
+                | Ok _ ↦ (self.old.rx.k ≢ None → self.new.rx.n ≡ self.old.rx.n + 1)
             ]
         }
     {

@@ -46,7 +46,9 @@ jobs:
           fetch-depth: 1
 
       - name: Install pinned Rust nightly for AnTT
-        uses: dtolnay/rust-toolchain@nightly-2026-08-15
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-08-15
 
       - name: Cache Cargo build for AnTT
         uses: actions/cache@v4
@@ -83,6 +85,14 @@ jobs:
         uses: rattle-tools/setup-rattle@v1
         with:
           version: '0.2.0'
+
+      - name: Cache Bazel output base
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel
+          key: bazel-rattle-${{ runner.os }}-${{ hashFiles('MODULE.bazel', '.bazelversion') }}
+          restore-keys: |
+            bazel-rattle-${{ runner.os }}-
 
       - name: Run static proof-hygiene audit
         run: ./toolchain/audit.sh --include-smoke
