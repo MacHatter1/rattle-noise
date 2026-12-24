@@ -1,1 +1,1 @@
-try-import %workspace%/../rattle/rattle/user.bazelrc
+try-import %workspace%/user.bazelrc

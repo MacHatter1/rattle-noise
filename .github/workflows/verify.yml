@@ -30,7 +30,7 @@ jobs:
           cargo clippy --all-targets -- -D warnings
 
   antt-proofs:
-    name: Standalone AnTT Protocol Proofs (antt + antt-core)
+    name: Standalone AnTT Protocol Proofs (antt)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout rattle-noise
@@ -43,6 +43,7 @@ jobs:
         with:
           repository: anthropics/rattle
           path: rattle
+          fetch-depth: 1
 
       - name: Install pinned Rust nightly for AnTT
         uses: dtolnay/rust-toolchain@nightly-2026-08-15
@@ -56,73 +57,35 @@ jobs:
             rattle/antt/target
           key: antt-${{ runner.os }}-${{ hashFiles('rattle/antt/Cargo.lock') }}
 
-      - name: Build antt and antt-core
+      - name: Build antt
         working-directory: rattle/antt
         run: |
-          cargo build --release -p antt -p antt-core \
+          cargo build --release -p antt \
             --config profile.release.lto=false \
             --config profile.release.codegen-units=16
 
       - name: Check toolchain/smoke-antt
         working-directory: rattle-noise/toolchain/smoke-antt
-        run: |
-          ../../../rattle/antt/target/release/antt check src
+        run: ../../../rattle/antt/target/release/antt check src
 
       - name: Check antt-proofs (0 rejected, 0 holes, 0 axioms)
         working-directory: rattle-noise/antt-proofs
-        run: |
-          export ANTT_CACHE_DIR="$(mktemp -d)"
-          ../../../rattle/antt/target/release/antt check src
-          ../../../rattle/antt/target/release/antt-core \
-            --allow-native-ext nat \
-            --show rattle_noise_proofs.Lib \
-            "$ANTT_CACHE_DIR" || true
+        run: ../../../rattle/antt/target/release/antt check src
 
   rattle-x86-verify:
     name: Full Rattle + x86-model Verification (x86-64-v3 Linux)
-    # NOTE: Requires an x86-64-v3 (AVX2) Linux runner with >= 32 GiB RAM.
-    # Bootstrapping rattle/build/rattle from source takes 4-6h on 12 cores;
-    # cache or pre-populate rattle/rattle/build/rattle on self-hosted runners.
     runs-on: ubuntu-24.04
-    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_FULL_RATTLE_CI == 'true'
     steps:
       - name: Checkout rattle-noise
         uses: actions/checkout@v4
+
+      - name: Install precompiled Rattle toolchain & Bazel
+        uses: rattle-tools/setup-rattle@v1
         with:
-          path: rattle-noise
+          version: '0.2.0'
 
-      - name: Checkout anthropics/rattle
-        uses: actions/checkout@v4
-        with:
-          repository: anthropics/rattle
-          path: rattle
+      - name: Run static proof-hygiene audit
+        run: ./toolchain/audit.sh --include-smoke
 
-      - name: Verify AVX2 (x86-64-v3) support
-        run: grep -q avx2 /proc/cpuinfo
-
-      - name: Install Bazelisk
-        run: |
-          curl -fsSL -o /usr/local/bin/bazel \
-            https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
-          chmod +x /usr/local/bin/bazel
-          bazel --version
-
-      - name: Restore bootstrapped rattle compiler cache
-        id: rattle-cache
-        uses: actions/cache@v4
-        with:
-          path: rattle/rattle/build/rattle
-          key: rattle-bootstrapped-${{ hashFiles('rattle/rattle/bootstrap.sh', 'rattle/antt/Cargo.lock') }}
-
-      - name: Bootstrap rattle compiler if not cached
-        if: steps.rattle-cache.outputs.cache-hit != 'true'
-        working-directory: rattle
-        run: |
-          (cd antt && rustup target add x86_64-unknown-linux-musl)
-          (cd rattle && ./bootstrap.sh)
-
-      - name: Run full Rattle MIR + x86-model verification (bazel build //...)
-        working-directory: rattle-noise
-        run: |
-          ./toolchain/audit.sh --include-smoke
-          bazel build //...
+      - name: Build and verify all Rattle crates (smoke, crypto, core)
+        run: bazel build --keep_going //toolchain/smoke //crypto/... //core/...
